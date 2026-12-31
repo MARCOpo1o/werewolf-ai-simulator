@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from werewolf.engine.game import GameEngine
+from werewolf.llm.fake_provider import FakeProvider
 from werewolf.reporting.privacy import build_public_report
 from werewolf.reporting.repository import GameRepository
 
@@ -150,7 +152,7 @@ class ReportApiTests(unittest.TestCase):
 
     def test_history_overlays_active_without_persisting_it(self):
         self.web_app.game_engine = SimpleNamespace(
-            state=SimpleNamespace(game_id=self.game_id)
+            state=SimpleNamespace(game_id=self.game_id, winner=None)
         )
         response = self.client.get("/api/games")
         self.assertEqual(response.status_code, 200)
@@ -171,7 +173,7 @@ class ReportApiTests(unittest.TestCase):
             "model_alias": "model",
         }) + "\n", encoding="utf-8")
         engine = mock.Mock()
-        engine.state = SimpleNamespace(game_id=new_game_id)
+        engine.state = SimpleNamespace(game_id=new_game_id, winner=None)
         engine.get_state_dict.return_value = {"game_id": new_game_id}
         with mock.patch.object(
             self.web_app, "create_engine_from_payload", return_value=engine,
@@ -182,6 +184,52 @@ class ReportApiTests(unittest.TestCase):
         active = next(game for game in games if game["game_id"] == new_game_id)
         self.assertEqual(active["completion_status"], "incomplete")
         self.assertEqual(active["display_status"], "active")
+
+    def test_final_advance_marks_retained_game_completed_in_history_and_report(self):
+        engine = GameEngine(
+            n_players=4, n_wolves=1, n_seers=0, seed=4,
+            output_dir=str(self.root), provider=FakeProvider(),
+            transcript_enabled=False, belief_snapshots=False,
+        )
+        self.addCleanup(engine.close)
+        self.web_app.game_engine = engine
+        game_id = engine.state.game_id
+        report_url = f"/api/games/{game_id}/report"
+
+        def history_entry():
+            response = self.client.get("/api/games")
+            self.assertEqual(response.status_code, 200)
+            return next(game for game in response.get_json()["games"]
+                        if game["game_id"] == game_id)
+
+        self.assertEqual(history_entry()["display_status"], "active")
+        self.assertEqual(
+            self.client.get(report_url).get_json()["overview"]["display_status"],
+            "active",
+        )
+
+        villagers = engine.state.get_alive_villagers()
+        for player in villagers[:-1]:
+            player.alive = False
+        engine.state.round = 1
+        engine._phase_index = engine.PHASE_ORDER.index("day_announce")
+        advanced = self.client.post("/api/advance")
+        self.assertEqual(advanced.status_code, 200)
+        self.assertTrue(advanced.get_json()["result"]["done"])
+        self.assertEqual(advanced.get_json()["game"]["winner"], "wolf")
+        self.assertIs(self.web_app.game_engine, engine)
+        self.assertEqual(self.client.get("/api/state").get_json()["game"]["winner"], "wolf")
+
+        entry = history_entry()
+        self.assertEqual(entry["completion_status"], "completed")
+        self.assertEqual(entry["display_status"], "completed")
+        for include_private in ("false", "true"):
+            with self.subTest(include_private=include_private):
+                response = self.client.get(f"{report_url}?include_private={include_private}")
+                self.assertEqual(response.status_code, 200)
+                overview = response.get_json()["overview"]
+                self.assertEqual(overview["completion_status"], "completed")
+                self.assertEqual(overview["display_status"], "completed")
 
     def test_report_survives_without_active_engine_and_is_cached(self):
         response = self.client.get(
