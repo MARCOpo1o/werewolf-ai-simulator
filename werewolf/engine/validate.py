@@ -55,10 +55,9 @@ def validate_action(
     player_role = observation["self"]["role"]
     alive_ids = {p["id"] for p in observation["alive_players"]}
 
-    if say:
-        valid_say, error = validate_say(say, player_role, required_action)
-        if not valid_say:
-            return False, error
+    valid_say, error = validate_say(say, player_role, required_action)
+    if not valid_say:
+        return False, error
 
     if required_action == "wolf_chat":
         return True, None
@@ -136,10 +135,15 @@ def validate_action(
 
 
 def validate_say(
-    say: dict,
+    say: object,
     player_role: str,
     required_action: str
 ) -> Tuple[bool, Optional[str]]:
+    if say is None:
+        return True, None
+    if not isinstance(say, dict):
+        return False, '"say" must be an object or null'
+
     allowed_channels = {"public"}
     if player_role == "werewolf":
         allowed_channels.add("werewolf")
@@ -152,7 +156,7 @@ def validate_say(
         if "public" in say:
             return False, "Cannot send public messages during wolf chat"
 
-    if required_action == "assess_beliefs":
+    if required_action == "assess_beliefs" and say:
         return False, 'No messages during the private assessment. Set "say": null'
 
     return True, None

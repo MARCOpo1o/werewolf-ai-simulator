@@ -460,6 +460,32 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.get_json()["errors"]["request"]["code"], "invalid_type")
 
+    def test_advance_retries_malformed_say_and_advances_phase(self):
+        provider = FakeProvider(results=[
+            success_result({"say": "Let's pick a target"}),
+            success_result({"say": {"werewolf": "Let's pick a target"}}),
+        ])
+        output_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(output_dir.cleanup)
+        self.webapp.game_engine = GameEngine(
+            n_players=4, n_wolves=1, n_seers=0, seed=4,
+            output_dir=output_dir.name, provider=provider,
+            transcript_enabled=False, belief_snapshots=False,
+        )
+
+        response = self.client.post("/api/advance")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data["game"]["phase"], "night_wolf_chat")
+        self.assertEqual(data["game"]["round"], 1)
+        self.assertEqual(provider.calls_made, 2)
+        messages = [
+            event["payload"]["text"] for event in data["result"]["phase_events"]
+            if event["type"] == "message" and event["channel"] == "werewolf"
+        ]
+        self.assertEqual(messages, ["Let's pick a target"])
+
     def test_failed_creation_preserves_active_engine(self):
         old_engine = mock.Mock()
         self.webapp.game_engine = old_engine

@@ -145,6 +145,21 @@ class ValidateActionTests(unittest.TestCase):
             "private_info": {},
         }
 
+    def test_vote_accepts_valid_and_empty_say(self):
+        for say in ({"public": "I vote for P2"}, {}, None):
+            with self.subTest(say=say):
+                response = {"action": {"vote_target": 2}, "say": say}
+                ok, err = validate_action(self._vote_obs(), response, None)
+                self.assertTrue(ok, err)
+
+    def test_vote_rejects_non_object_say(self):
+        for say in ("I vote for P2", "", ["P2"], [], 2, 0, True, False):
+            with self.subTest(say=say):
+                response = {"action": {"vote_target": 2}, "say": say}
+                ok, err = validate_action(self._vote_obs(), response, None)
+                self.assertFalse(ok)
+                self.assertEqual(err, '"say" must be an object or null')
+
     # --- vote normalization ---
 
     def test_vote_int(self):
