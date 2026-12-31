@@ -1,4 +1,4 @@
-import importlib
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -396,6 +396,10 @@ class EngineLifecycleTests(unittest.TestCase):
             engine.close()
 
 
+@unittest.skipUnless(
+    importlib.util.find_spec("flask") and importlib.util.find_spec("dotenv"),
+    "Flask and python-dotenv are required for web API tests",
+)
 class WebApiTests(unittest.TestCase):
     def setUp(self):
         with mock.patch("dotenv.load_dotenv"):

@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -7,7 +8,6 @@ from unittest import mock
 
 from werewolf.reporting.privacy import build_public_report
 from werewolf.reporting.repository import GameRepository
-from werewolf.web import app as web_app
 
 
 SENTINEL = "NEVER_APPEAR_IN_PUBLIC_RESPONSE"
@@ -99,22 +99,28 @@ class PublicProjectionTests(unittest.TestCase):
         self.assertNotIn(SENTINEL, serialized)
 
 
+@unittest.skipUnless(
+    importlib.util.find_spec("flask") and importlib.util.find_spec("dotenv"),
+    "Flask and python-dotenv are required for web API tests",
+)
 class ReportApiTests(unittest.TestCase):
     def setUp(self):
+        with mock.patch("dotenv.load_dotenv"):
+            self.web_app = importlib.import_module("werewolf.web.app")
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.game_id = "game_7_private"
         write_private_game(self.root, self.game_id)
-        self.old_repository = web_app.game_repository
-        self.old_engine = web_app.game_engine
-        web_app.game_repository = GameRepository(self.root)
-        web_app.game_engine = None
-        web_app.app.config["TESTING"] = True
-        self.client = web_app.app.test_client()
+        self.old_repository = self.web_app.game_repository
+        self.old_engine = self.web_app.game_engine
+        self.web_app.game_repository = GameRepository(self.root)
+        self.web_app.game_engine = None
+        self.web_app.app.config["TESTING"] = True
+        self.client = self.web_app.app.test_client()
 
     def tearDown(self):
-        web_app.game_repository = self.old_repository
-        web_app.game_engine = self.old_engine
+        self.web_app.game_repository = self.old_repository
+        self.web_app.game_engine = self.old_engine
         self.tmp.cleanup()
 
     def test_default_report_is_server_side_public_projection(self):
@@ -143,20 +149,20 @@ class ReportApiTests(unittest.TestCase):
         raw.close()
 
     def test_history_overlays_active_without_persisting_it(self):
-        web_app.game_engine = SimpleNamespace(
+        self.web_app.game_engine = SimpleNamespace(
             state=SimpleNamespace(game_id=self.game_id)
         )
         response = self.client.get("/api/games")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["games"][0]["display_status"], "active")
-        with open(web_app.game_repository.meta_path(self.game_id), encoding="utf-8") as f:
+        with open(self.web_app.game_repository.meta_path(self.game_id), encoding="utf-8") as f:
             self.assertNotIn("display_status", json.load(f))
 
     def test_new_game_appears_in_already_reconciled_history(self):
         # Reconcile first, matching the browser sequence from the audit.
         self.client.get("/api/games")
         new_game_id = "game_8_new_active"
-        path = web_app.game_repository.log_path(new_game_id)
+        path = self.web_app.game_repository.log_path(new_game_id)
         path.write_text(json.dumps({
             "type": "config", "game_id": new_game_id,
             "created_at": "2026-07-14T11:00:00Z", "seed": 8,
@@ -168,7 +174,7 @@ class ReportApiTests(unittest.TestCase):
         engine.state = SimpleNamespace(game_id=new_game_id)
         engine.get_state_dict.return_value = {"game_id": new_game_id}
         with mock.patch.object(
-            web_app, "create_engine_from_payload", return_value=engine,
+            self.web_app, "create_engine_from_payload", return_value=engine,
         ):
             created = self.client.post("/api/new", json={"model": "fast"})
         self.assertEqual(created.status_code, 200)
@@ -182,7 +188,7 @@ class ReportApiTests(unittest.TestCase):
             f"/api/games/{self.game_id}/report?include_private=true"
         )
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(web_app.game_repository.report_path(self.game_id).exists())
+        self.assertTrue(self.web_app.game_repository.report_path(self.game_id).exists())
         self.assertEqual(response.get_json()["overview"]["display_status"], "incomplete")
 
     def test_report_cache_invalidates_when_jsonl_changes(self):
@@ -190,7 +196,7 @@ class ReportApiTests(unittest.TestCase):
             f"/api/games/{self.game_id}/report?include_private=true"
         ).get_json()
         self.assertEqual(first["overview"]["completion_status"], "incomplete")
-        with open(web_app.game_repository.log_path(self.game_id), "a", encoding="utf-8") as f:
+        with open(self.web_app.game_repository.log_path(self.game_id), "a", encoding="utf-8") as f:
             f.write(json.dumps({
                 "type": "outcome", "winner": "wolf", "rounds": 1,
                 "remaining": [1],
@@ -205,7 +211,7 @@ class ReportApiTests(unittest.TestCase):
         first = self.client.get(
             f"/api/games/{self.game_id}/report?include_private=true"
         ).get_json()
-        report_path = web_app.game_repository.report_path(self.game_id)
+        report_path = self.web_app.game_repository.report_path(self.game_id)
         with open(report_path, encoding="utf-8") as handle:
             cached = json.load(handle)
         cached["report_build_version"] = -1
