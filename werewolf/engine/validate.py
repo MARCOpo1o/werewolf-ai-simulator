@@ -2,10 +2,21 @@ import math
 import re
 from typing import Tuple, Optional
 
+from werewolf.engine.limits import (
+    PUBLIC_MESSAGE_MAX_CHARS,
+    WOLF_MESSAGE_MAX_CHARS,
+    truncate_text,
+)
+
 _PLAYER_PREFIX = re.compile(
     r"^(?:p|player)\s*(\d+)$",
     re.IGNORECASE,
 )
+
+_SPEECH_LIMITS = {
+    "wolf_chat": ("werewolf", WOLF_MESSAGE_MAX_CHARS),
+    "speak_public": ("public", PUBLIC_MESSAGE_MAX_CHARS),
+}
 
 
 def _to_int(value) -> int:
@@ -158,6 +169,15 @@ def validate_say(
 
     if required_action == "assess_beliefs" and say:
         return False, 'No messages during the private assessment. Set "say": null'
+
+    if required_action in _SPEECH_LIMITS:
+        channel, limit = _SPEECH_LIMITS[required_action]
+        message = say.get(channel)
+        if message and not isinstance(message, str):
+            try:
+                truncate_text(message, limit)
+            except TypeError:
+                return False, f'Message in "say.{channel}" must be text'
 
     return True, None
 
