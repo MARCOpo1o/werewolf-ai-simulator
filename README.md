@@ -36,6 +36,23 @@ python3 scripts/smoke_test_model.py gemini_flash_lite
 
 Model aliases live in `werewolf/llm/registry.py`:
 
+Current models (IDs checked Dec 31, 2026):
+
+| Alias | Model | Provider | Tier |
+|---|---|---|---|
+| `grok47` | grok-4.7 | xAI (exact billing) | flagship |
+| `gemini35_flash_lite` | gemini-3.5-flash-lite | LiteLLM (estimate) | small |
+| `gemini38_flash` | gemini-3.8-flash | LiteLLM (estimate) | medium |
+| `gemini4_carbon` | gemini-4-carbon | LiteLLM (estimate) | flagship |
+| `claude_haiku55` | claude-haiku-5-5 | LiteLLM (estimate) | small |
+| `claude_sonnet56` | claude-sonnet-5-6 | LiteLLM (estimate) | medium |
+| `claude_opus56` | claude-opus-5-6 | LiteLLM (estimate) | large |
+| `gpt6_luna` | gpt-6-luna | LiteLLM (estimate) | small |
+| `gpt62_sol` | gpt-6.2-sol | LiteLLM (estimate) | medium |
+| `gpt63_astra` | gpt-6.3-astra | LiteLLM (estimate) | flagship |
+
+Earlier models, kept unchanged so that older runs stay comparable:
+
 | Alias | Model | Provider | Notes |
 |---|---|---|---|
 | `fast` | grok-4.3, provider-default reasoning | xAI (exact billing) | default |
@@ -68,7 +85,7 @@ Cost: $0.011240 [sources: pricing_table_estimate]
 python -m werewolf.web.app
 ```
 
-Open [http://localhost:5000](http://localhost:5000). The setup supports a Quick homogeneous game or a Model Matchup with independent Werewolf, Villager, and Seer models. Custom settings expose generation controls, discussion cycles, and belief instrumentation. Optional health checks make exactly one provider request and report model identity, JSON validity, detected parameter adjustments, usage, and cost before a game starts.
+Open [http://localhost:5000](http://localhost:5000). The game is drawn as a pixel-art village: wolves, villagers and the seer sit around the table, night falls with the phase, and speech, votes and deaths play out in the scene. Click a character for its event history. All art is drawn in code by `werewolf/web/static/pixel.js`. On macOS, AirPlay may already use port 5000; if so, run `python -m flask --app werewolf.web.app run --port 5050`. The setup supports a Quick homogeneous game or a Model Matchup with independent Werewolf, Villager, and Seer models. Custom settings expose generation controls, discussion cycles, and belief instrumentation. Optional health checks make exactly one provider request and report model identity, JSON validity, detected parameter adjustments, usage, and cost before a game starts.
 
 The JSON API exposes `/api/models`, `/api/models/<alias>/health-check`, `/api/new`, `/api/advance`, `/api/state`, and `/api/usage`. Web game creation accepts curated aliases only; CLI tools continue to support full provider model IDs.
 
@@ -131,9 +148,9 @@ Live paid tests are opt-in only via `scripts/smoke_test_model.py`.
 
 ### Screenshots
 
-| Game setup | In-game (phase / transcript) |
+| Night | Day |
 |------------|------------------------------|
-| ![Setup](screenshots/setup.png) | ![Game](screenshots/gameplay.png) |
+| ![Night: the wolves whisper](screenshots/night.png) | ![Day: a villager speaks](screenshots/day.png) |
 
 ## Outputs and repo hygiene
 

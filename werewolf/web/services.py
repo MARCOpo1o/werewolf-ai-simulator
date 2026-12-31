@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -287,8 +288,10 @@ def health_check(alias: str, data: Any) -> tuple[dict, int]:
     text = str(result.text or "").strip()
     json_valid = False
     if text:
+        # Some models wrap JSON in a Markdown fence; games accept that too.
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(fenced.group(1) if fenced else text)
             json_valid = (
                 isinstance(parsed, dict) and parsed.get("health") == "ok"
             )

@@ -4,20 +4,44 @@ let eventIndex = 0;
 let isSteppingThroughEvents = false;
 let autoPlayActive = false;
 let autoPlayTimer = null;
-let prefetchedData = null;
 let prefetchPromise = null;
 let modelCatalog = [];
 const healthCache = new Map();
 
-const PLAYER_EMOJIS = ['👤', '🧑', '👩', '🧔', '👨', '👵', '🧓', '👱', '🧑‍🦰', '👩‍🦳', '🧑‍🦱', '👨‍🦲', '🧑‍🦲', '👴', '👧'];
-const AUTO_PLAY_DELAY_MS = 0;
+// Deaths already revealed on screen. The engine state is one phase ahead of
+// the events being shown, so a victim keeps standing until it is announced.
+let shownDead = new Set();
+
+const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, ch => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+/** Pause after the current event in auto play; long texts stay longer. */
+function autoPlayDelay() {
+    const speed = document.getElementById('speed-select').value;
+    if (speed === 'max') return 0;
+    const event = isSteppingThroughEvents ? phaseEvents[eventIndex] : null;
+    if (!event) return 0;
+    const length = (event.payload.text || event.payload.thought || '').length;
+    const ms = Math.min(9000, 1400 + length * 22);
+    return speed === 'fast' ? ms / 3 : ms;
+}
 
 async function fetchState() {
     const response = await fetch('/api/state');
     const data = await response.json();
     if (data.game) {
         gameState = data.game;
+        revealAllDeaths();
         renderGame();
+        clearCenterDisplay();
+        // After a page reload, refill the log with what already happened.
+        document.getElementById('event-list').replaceChildren();
+        filterDisplayableEvents(gameState.events || []).forEach(addEventToLog);
+        const over = Boolean(gameState.winner);
+        const btn = document.getElementById('advance-btn');
+        btn.disabled = over;
+        btn.textContent = over ? 'Game Over' : 'Next Phase';
+        document.getElementById('autoplay-btn').disabled = over;
     }
     return data;
 }
@@ -37,9 +61,10 @@ async function newGame(payload) {
     phaseEvents = [];
     eventIndex = 0;
     isSteppingThroughEvents = false;
-    prefetchedData = null;
     prefetchPromise = null;
     if (autoPlayActive) stopAutoPlay();
+    shownDead = new Set();
+    document.getElementById('event-list').replaceChildren();
     renderGame();
     clearCenterDisplay();
     const btn = document.getElementById('advance-btn');
@@ -58,14 +83,19 @@ async function fetchModels() {
 
 function populateModelSelectors() {
     const selectors = ['quick-model', 'wolf-model', 'villager-model', 'seer-model'];
-    const options = modelCatalog.map(model =>
-        `<option value="${model.alias}">${model.display_name}</option>`
-    ).join('');
+    const option = model => `<option value="${model.alias}">${model.display_name}</option>`;
+    const current = modelCatalog.filter(model => model.tags.includes('current'));
+    const earlier = modelCatalog.filter(model => !model.tags.includes('current'));
+    const options = `<optgroup label="Current models">${current.map(option).join('')}</optgroup>`
+        + `<optgroup label="Earlier models">${earlier.map(option).join('')}</optgroup>`;
     selectors.forEach(id => {
         const select = document.getElementById(id);
         select.innerHTML = options;
     });
-    const defaultAlias = modelCatalog.some(m => m.alias === 'fast') ? 'fast' : modelCatalog[0]?.alias;
+    // Prefer a model that can actually run: current, low cost, key configured.
+    const ready = current.filter(model => model.key_configured);
+    const defaultAlias = (ready.find(model => model.cost_tier === 'low') || ready[0]
+        || modelCatalog.find(model => model.key_configured) || current[0] || modelCatalog[0])?.alias;
     document.getElementById('quick-model').value = defaultAlias || '';
     document.getElementById('wolf-model').value = defaultAlias || '';
     document.getElementById('villager-model').value = defaultAlias || '';
@@ -235,12 +265,16 @@ function clearSetupErrors() {
     container.classList.add('hidden');
 }
 
-function applyPhaseResult(data, fromAutoPlay = false) {
+function applyPhaseResult(data) {
     const btn = document.getElementById('advance-btn');
     gameState = data.game;
     renderGame();
 
     if (data.result.done) {
+        // Log what the final phase decided before the result banner covers it.
+        filterDisplayableEvents(data.result.phase_events || []).forEach(addEventToLog);
+        revealAllDeaths();
+        renderGame();
         btn.textContent = 'Game Over';
         btn.disabled = true;
         showWinner();
@@ -257,28 +291,42 @@ function applyPhaseResult(data, fromAutoPlay = false) {
         showCurrentEvent();
         updateButtonText();
         btn.disabled = false;
-        if (!fromAutoPlay && !autoPlayActive) prefetchNextPhase();
+        prefetchNextPhase();
     } else {
         isSteppingThroughEvents = false;
         clearCenterDisplay();
         btn.textContent = 'Next Phase';
         btn.disabled = false;
-        if (!fromAutoPlay && !autoPlayActive) prefetchNextPhase();
+        prefetchNextPhase();
     }
 }
 
-function prefetchNextPhase() {
-    if (prefetchPromise) return;
-    prefetchPromise = fetch('/api/advance', { method: 'POST' })
-        .then(r => r.json())
-        .then(data => {
-            prefetchedData = data;
-            prefetchPromise = null;
-        })
-        .catch(() => { prefetchPromise = null; });
+/** Ask the engine for its next phase. Only one request may be open at a time:
+ *  a second one would skip ahead and show the phases out of order. */
+function requestPhase() {
+    if (!prefetchPromise) {
+        prefetchPromise = fetch('/api/advance', { method: 'POST' }).then(r => r.json());
+    }
+    return prefetchPromise;
 }
 
-async function advancePhase(fromAutoPlay = false) {
+function prefetchNextPhase() {
+    if (gameState?.winner) return;
+    requestPhase().catch(() => {});  // reported when the phase is shown
+}
+
+/** The next phase, from the prefetch if there is one. Null if a new game began. */
+async function takeNextPhase() {
+    const request = requestPhase();
+    try {
+        const data = await request;
+        return prefetchPromise === request ? data : null;
+    } finally {
+        if (prefetchPromise === request) prefetchPromise = null;
+    }
+}
+
+async function advancePhase() {
     const btn = document.getElementById('advance-btn');
 
     if (isSteppingThroughEvents) {
@@ -291,32 +339,24 @@ async function advancePhase(fromAutoPlay = false) {
             clearCenterDisplay();
             btn.textContent = 'Next Phase';
             btn.disabled = false;
-            if (!autoPlayActive) prefetchNextPhase();
+            prefetchNextPhase();
         }
         return;
     }
 
-    if (!fromAutoPlay) {
-        btn.disabled = true;
-        btn.textContent = 'Loading...';
-    }
+    btn.disabled = true;
+    btn.textContent = 'Loading...';
 
     try {
-        let data;
-        if (prefetchedData) {
-            data = prefetchedData;
-            prefetchedData = null;
-        } else {
-            const response = await fetch('/api/advance', { method: 'POST' });
-            data = await response.json();
-        }
+        const data = await takeNextPhase();
+        if (!data) return;
         if (data.error) {
             alert('Error: ' + data.error);
             btn.disabled = false;
             btn.textContent = 'Next Phase';
             return;
         }
-        applyPhaseResult(data, fromAutoPlay);
+        applyPhaseResult(data);
     } catch (err) {
         alert('Error: ' + err.message);
         btn.disabled = false;
@@ -361,7 +401,7 @@ function autoPlayTick() {
         eventIndex++;
         showCurrentEvent();
         updateButtonText();
-        autoPlayTimer = setTimeout(autoPlayTick, AUTO_PLAY_DELAY_MS);
+        autoPlayTimer = setTimeout(autoPlayTick, autoPlayDelay());
         return;
     }
 
@@ -372,27 +412,22 @@ function autoPlayTick() {
 
     (async () => {
         let data;
-        if (prefetchedData) {
-            data = prefetchedData;
-            prefetchedData = null;
-        } else {
-            try {
-                const response = await fetch('/api/advance', { method: 'POST' });
-                data = await response.json();
-            } catch (err) {
-                alert('Error: ' + err.message);
-                stopAutoPlay();
-                return;
-            }
+        try {
+            data = await takeNextPhase();
+        } catch (err) {
+            alert('Error: ' + err.message);
+            stopAutoPlay();
+            return;
         }
+        if (!data) return;
         if (data.error) {
             alert('Error: ' + data.error);
             stopAutoPlay();
             return;
         }
-        applyPhaseResult(data, true);
+        applyPhaseResult(data);
         if (gameState.winner) return;
-        autoPlayTimer = setTimeout(autoPlayTick, AUTO_PLAY_DELAY_MS);
+        autoPlayTimer = setTimeout(autoPlayTick, autoPlayDelay());
     })();
 }
 
@@ -420,139 +455,111 @@ function updateButtonText() {
     }
 }
 
+const nameTag = (id, prefix = 'Player ') =>
+    `<b class="${getRoleClass(getPlayer(id))}">${prefix}${id}</b>`;
+
+/** What the dialog box and the scene show for one event. */
+function describeEvent(event) {
+    const { speaker_id: speaker, payload } = event;
+    switch (event.type) {
+        case 'message': {
+            const whisper = event.channel === 'werewolf';
+            return { css: whisper ? 'speech whisper' : 'speech', face: speaker,
+                hint: whisper ? 'whispers to the wolves' : 'says',
+                html: escapeHtml(payload.text), scene: { type: whisper ? 'whisper' : 'message', actor: speaker } };
+        }
+        case 'thought':
+            return { css: 'thought', face: speaker, hint: 'thinks (hidden from the others)',
+                html: escapeHtml(payload.thought), scene: { type: 'thought', actor: speaker } };
+        case 'vote':
+            return { css: 'action', face: speaker, hint: payload.vote_stage === 'runoff' ? 'runoff vote' : 'votes',
+                html: `Votes to eliminate ${nameTag(payload.target_id)}.`,
+                scene: { type: 'vote', actor: speaker, target: payload.target_id } };
+        case 'divine_result':
+            return { css: 'action seer-turn', face: speaker, hint: 'looks into the night',
+                html: `${nameTag(payload.target_id)} is ${payload.is_werewolf
+                    ? '<b class="result wolf">A WEREWOLF</b>' : '<b class="result village">NOT A WOLF</b>'}`,
+                scene: { type: 'divine', actor: speaker, target: payload.target_id } };
+        case 'death_announcement':
+        case 'elimination': {
+            const victim = payload.victim_id ?? payload.eliminated_id;
+            const byWolves = payload.cause === 'wolf_kill';
+            return { css: 'death', face: victim, hint: byWolves ? 'was killed by the wolves' : 'was voted out',
+                html: `Their role was <b class="result ${getRoleClass(getPlayer(victim))}">${
+                    escapeHtml((getPlayer(victim)?.role || 'unknown').toUpperCase())}</b>`,
+                scene: null, dies: victim };
+        }
+        case 'kill':
+            return { css: 'death', title: 'The wolves', html: `They have chosen their target: ${nameTag(payload.victim_id)}.`,
+                scene: { type: 'kill', target: payload.victim_id } };
+        case 'runoff_announcement':
+            return { css: 'action', title: 'The vote is tied',
+                html: `Runoff between ${payload.candidates.map(id => nameTag(id)).join(' and ')}. Only they can be voted for.`, scene: null };
+        case 'no_elimination':
+            return { css: 'action', title: 'The runoff is tied', html: 'No one is eliminated today.', scene: null };
+        default:
+            return { css: '', title: '', html: '', scene: null };
+    }
+}
+
+function setDialog({ css = '', face = null, title = '', hint = '', html = '' }) {
+    const display = document.getElementById('center-display');
+    display.className = css;
+    const portrait = document.getElementById('dialog-portrait');
+    const player = face === null ? null : getPlayer(face);
+    portrait.classList.toggle('hidden', !player);
+    if (player) PixelScene.portrait(portrait, player.id, player.role);
+    document.getElementById('dialog-name').innerHTML = player
+        ? `${nameTag(player.id)} <span class="speaker-role">${player.role}</span> <span class="display-hint">${hint}</span>`
+        : `<b>${title}</b>`;
+    const text = document.getElementById('dialog-text');
+    text.innerHTML = html;
+    text.scrollTop = 0;
+}
+
 function showCurrentEvent() {
     const event = phaseEvents[eventIndex];
     if (!event) return;
-
-    const display = document.getElementById('center-display');
-    const content = display.querySelector('.display-content');
-    
-    display.classList.remove('hidden', 'speech', 'thought', 'action', 'wolf', 'seer', 'village');
-    
-    highlightPlayer(event.speaker_id);
-    
-    if (event.type === 'message') {
-        const player = getPlayer(event.speaker_id);
-        const roleClass = getRoleClass(player);
-        display.classList.add('speech', roleClass);
-        
-        const channelLabel = event.channel === 'werewolf' ? '(whisper to wolves)' : '';
-        content.innerHTML = `
-            <div class="display-header">
-                <span class="speaker-icon">${PLAYER_EMOJIS[event.speaker_id % PLAYER_EMOJIS.length]}</span>
-                <span class="speaker-name ${roleClass}">Player ${event.speaker_id}</span>
-                <span class="speaker-role">${player?.role || ''} ${channelLabel}</span>
-            </div>
-            <div class="display-text">"${event.payload.text}"</div>
-            <div class="display-hint">💬 Speaking</div>
-        `;
-    } else if (event.type === 'thought') {
-        const player = getPlayer(event.speaker_id);
-        const roleClass = getRoleClass(player);
-        display.classList.add('thought', roleClass);
-        
-        content.innerHTML = `
-            <div class="display-header">
-                <span class="speaker-icon">${PLAYER_EMOJIS[event.speaker_id % PLAYER_EMOJIS.length]}</span>
-                <span class="speaker-name ${roleClass}">Player ${event.speaker_id}</span>
-                <span class="speaker-role">${player?.role || ''}</span>
-            </div>
-            <div class="display-text">${event.payload.thought}</div>
-            <div class="display-hint">💭 Thinking (hidden from others)</div>
-        `;
-    } else if (event.type === 'vote') {
-        const voter = getPlayer(event.speaker_id);
-        const target = getPlayer(event.payload.target_id);
-        display.classList.add('action');
-        
-        content.innerHTML = `
-            <div class="action-icon">🗳️</div>
-            <div class="display-text">
-                <span class="${getRoleClass(voter)}">Player ${event.speaker_id}</span> 
-                votes to eliminate 
-                <span class="${getRoleClass(target)}">Player ${event.payload.target_id}</span>
-            </div>
-        `;
-    } else if (event.type === 'divine_result') {
-        const isWolf = event.payload.is_werewolf;
-        display.classList.add('action', 'seer');
-        
-        content.innerHTML = `
-            <div class="action-icon">🔮</div>
-            <div class="display-text">
-                <span class="seer">Seer (P${event.speaker_id})</span> investigates 
-                <span class="${isWolf ? 'wolf' : 'village'}">Player ${event.payload.target_id}</span>
-            </div>
-            <div class="result ${isWolf ? 'wolf' : 'village'}">
-                ${isWolf ? '🐺 WEREWOLF!' : '✓ NOT A WOLF'}
-            </div>
-        `;
-    } else if (event.type === 'death_announcement' || event.type === 'elimination') {
-        const victimId = event.payload.victim_id ?? event.payload.eliminated_id;
-        const victim = getPlayer(victimId);
-        const cause = event.payload.cause;
-        const isWolfKill = cause === 'wolf_kill';
-        display.classList.add('action', 'death');
-        
-        content.innerHTML = `
-            <div class="action-icon">${isWolfKill ? '🐺💀' : '⚰️'}</div>
-            <div class="display-text">
-                <span class="${getRoleClass(victim)}">Player ${victimId}</span> 
-                was ${isWolfKill ? 'killed by the wolves!' : 'voted out!'}
-            </div>
-            <div class="result ${getRoleClass(victim)}">
-                Role: ${victim?.role?.toUpperCase() || 'UNKNOWN'}
-            </div>
-        `;
-    } else if (event.type === 'kill') {
-        display.classList.add('action', 'wolf');
-        content.innerHTML = `
-            <div class="action-icon">🐺🎯</div>
-            <div class="display-text">
-                Wolves have chosen their target: 
-                <span class="victim">Player ${event.payload.victim_id}</span>
-            </div>
-        `;
-    } else if (event.type === 'runoff_announcement') {
-        const candidates = event.payload.candidates.map(c => `Player ${c}`).join(' vs ');
-        display.classList.add('action');
-        content.innerHTML = `
-            <div class="action-icon">⚖️</div>
-            <div class="display-text">
-                Vote tied! Runoff: ${candidates}
-            </div>
-            <div class="display-hint">Only these candidates can be voted for</div>
-        `;
-    } else if (event.type === 'no_elimination') {
-        display.classList.add('action');
-        content.innerHTML = `
-            <div class="action-icon">🤝</div>
-            <div class="display-text">
-                Runoff tied — no one is eliminated today!
-            </div>
-            <div class="display-hint">The village could not reach a consensus</div>
-        `;
+    const view = describeEvent(event);
+    if (view.dies !== undefined) {
+        shownDead.add(view.dies);
+        renderPlayers();
     }
-
+    setDialog(view);
+    PixelScene.act(view.scene);
+    highlightPlayer(view.face);
     addEventToLog(event);
 }
 
 function highlightPlayer(playerId) {
-    document.querySelectorAll('.player-card').forEach(card => {
-        card.classList.remove('active', 'speaking');
-    });
-    if (playerId !== null && playerId !== undefined) {
-        const card = document.querySelector(`.player-card[data-player-id="${playerId}"]`);
-        if (card) {
-            card.classList.add('active', 'speaking');
-        }
-    }
+    document.querySelectorAll('.player-card').forEach(card =>
+        card.classList.toggle('active', card.dataset.playerId === String(playerId)));
 }
 
+function revealAllDeaths() {
+    shownDead = new Set(gameState.players.filter(p => !p.alive).map(p => p.id));
+}
+
+const PHASE_NOTES = {
+    setup: 'Everyone has taken a seat. The first night is about to fall.',
+    night_wolf_chat: 'The village sleeps. The wolves are awake.',
+    night_wolf_kill: 'The wolves have made their choice.',
+    night_seer: 'The seer closes the book. Dawn is near.',
+    day_announce: 'The village wakes up and counts who is left.',
+    day_discuss: 'Everyone has spoken.',
+    day_vote: 'The ballots are counted.',
+};
+
 function clearCenterDisplay() {
-    const display = document.getElementById('center-display');
-    display.classList.add('hidden');
+    PixelScene.act(null);
     highlightPlayer(null);
+    if (!gameState) return;
+    if (gameState.winner) {
+        setDialog({ title: 'The game is over', html: gameState.winner === 'wolf'
+            ? 'The wolves have taken the village.' : 'The village has driven out every wolf.' });
+    } else {
+        setDialog({ title: formatPhase(gameState.phase), html: PHASE_NOTES[gameState.phase] || '' });
+    }
 }
 
 function getPlayer(id) {
@@ -571,8 +578,6 @@ function renderGame() {
 
     document.getElementById('round-info').textContent = `Round: ${gameState.round}`;
     document.getElementById('phase-info').textContent = `Phase: ${formatPhase(gameState.phase)}`;
-    document.getElementById('team-counts').textContent =
-        `Wolves: ${gameState.alive_wolves} | Villagers: ${gameState.alive_villagers}`;
     const assignments = gameState.model_assignment || {};
     const activeAliases = [...new Set(Object.values(assignments)
         .filter(item => item.active !== false)
@@ -581,6 +586,7 @@ function renderGame() {
     document.getElementById('model-info').textContent = activeAliases.length
         ? `Models: ${activeAliases.join(' vs ')}` : 'Model: -';
 
+    document.body.classList.toggle('night', !gameState.winner && gameState.phase.startsWith('night'));
     renderPlayers();
     renderWinner();
 }
@@ -598,42 +604,39 @@ function formatPhase(phase) {
     return phases[phase] || phase;
 }
 
+function modelForRole(role) {
+    const item = gameState.model_assignment?.[role];
+    return item ? (item.alias || item.requested_model || '') : '';
+}
+
+/** Name tags over the canvas. They are buttons, so the scene works by keyboard. */
 function renderPlayers() {
+    if (!gameState) return;
+    PixelScene.update(gameState, shownDead);
+    // Count what has been revealed, so the header does not spoil a pending death.
+    const standing = gameState.players.filter(p => !shownDead.has(p.id));
+    const wolves = standing.filter(p => p.role === 'werewolf').length;
+    document.getElementById('team-counts').textContent = `Wolves: ${wolves} | Villagers: ${standing.length - wolves}`;
     const circle = document.getElementById('player-circle');
-    circle.innerHTML = '';
-
-    const players = gameState.players;
-    const n = players.length;
-    const rect = circle.getBoundingClientRect();
-    const centerX = rect.width / 2;
-    const centerY = rect.height / 2;
-    const radius = Math.min(centerX, centerY) * 0.78;
-
-    players.forEach((player, i) => {
-        const angle = (2 * Math.PI * i / n) - Math.PI / 2;
-        const x = centerX + radius * Math.cos(angle);
-        const y = centerY + radius * Math.sin(angle);
-
-        const card = document.createElement('div');
-        card.className = 'player-card';
+    const active = circle.querySelector('.player-card.active')?.dataset.playerId;
+    circle.replaceChildren(...PixelScene.layout().map(seat => {
+        const player = getPlayer(seat.id);
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = `player-card ${getRoleClass(player)}`;
+        card.classList.toggle('dead', shownDead.has(player.id));
+        card.classList.toggle('below', seat.below);
+        card.classList.toggle('active', active === String(player.id));
         card.dataset.playerId = player.id;
-        if (!player.alive) card.classList.add('dead');
-
-        const roleClass = getRoleClass(player);
-        card.classList.add(roleClass);
-
-        card.style.left = `${x}px`;
-        card.style.top = `${y}px`;
-
-        card.innerHTML = `
-            <div class="avatar">${PLAYER_EMOJIS[player.id % PLAYER_EMOJIS.length]}</div>
-            <div class="player-name">Player ${player.id}</div>
-            <div class="player-role">${player.role}</div>
-        `;
-
+        card.style.left = `${seat.x}px`;
+        card.style.top = `${seat.below ? seat.feet : seat.head}px`;
+        card.style.setProperty('--sprite', `${22 * seat.unit}px`);
+        const model = modelForRole(player.role);
+        card.title = `Player ${player.id}, ${player.role}${model ? `, ${model}` : ''}`;
+        card.innerHTML = `<span class="player-tag"><b>P${player.id}</b><small>${player.role}</small></span>`;
         card.onclick = () => showMemoryModal(player.id);
-        circle.appendChild(card);
-    });
+        return card;
+    }));
 }
 
 function addEventToLog(event) {
@@ -653,9 +656,9 @@ function formatEventForLog(event) {
             return `<strong>— ${formatPhase(event.payload.new_phase)} —</strong>`;
         case 'message':
             const channel = event.channel === 'werewolf' ? ' (wolf)' : '';
-            return `💬 ${pid}${channel}: "${truncate(event.payload.text, 50)}"`;
+            return `💬 ${pid}${channel}: "${escapeHtml(truncate(event.payload.text, 90))}"`;
         case 'thought':
-            return `💭 ${pid}: "${truncate(event.payload.thought, 50)}"`;
+            return `💭 ${pid}: "${escapeHtml(truncate(event.payload.thought, 70))}"`;
         case 'vote':
             return `🗳️ ${event.payload.vote_stage === 'runoff' ? 'Runoff · ' : ''}${pid} → P${event.payload.target_id}`;
         case 'elimination':
@@ -677,7 +680,7 @@ function formatEventForLog(event) {
         case 'no_elimination':
             return `🤝 Runoff tied — no elimination today`;
         default:
-            return JSON.stringify(event.payload);
+            return escapeHtml(JSON.stringify(event.payload));
     }
 }
 
@@ -693,7 +696,7 @@ function showWinner() {
         display.classList.remove('hidden', 'wolf-win', 'village-win');
         display.classList.add(gameState.winner === 'wolf' ? 'wolf-win' : 'village-win');
         const result = document.createElement('span');
-        result.textContent = `${gameState.winner.toUpperCase()} WINS!`;
+        result.textContent = gameState.winner === 'wolf' ? 'WOLVES WIN!' : 'VILLAGE WINS!';
         const report = document.createElement('a');
         report.href = `/games/${encodeURIComponent(gameState.game_id)}`;
         report.textContent = 'Open forensic report';
@@ -807,4 +810,7 @@ document.addEventListener('keydown', (e) => {
     advancePhase();
 });
 
-document.addEventListener('DOMContentLoaded', () => Promise.all([fetchState(), fetchModels()]));
+document.addEventListener('DOMContentLoaded', () => {
+    PixelScene.init(document.getElementById('scene'), renderPlayers);
+    return Promise.all([fetchState(), fetchModels()]);
+});

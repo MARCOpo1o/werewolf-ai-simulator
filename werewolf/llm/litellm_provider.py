@@ -8,6 +8,7 @@ provider_reported. Exact-billing providers (xAI) use their direct adapter.
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Optional
@@ -79,6 +80,98 @@ def _sanitize_error_message(exc: Exception, limit: int = 300) -> str:
     return " ".join(redacted)[:limit]
 
 
+_SECRET_PREFIXES = ("aiza", "sk-", "xai-", "bearer", "key=")
+
+
+def _redact(text: str) -> str:
+    """Redact anything that looks like a credential, keep all other text."""
+    out = []
+    for token in str(text).split(" "):
+        lowered = token.lower().strip("\"'")
+        if lowered.startswith(_SECRET_PREFIXES) or "api_key" in lowered:
+            out.append("[REDACTED]")
+        else:
+            out.append(token)
+    return " ".join(out)
+
+
+def _request_id_from_headers(headers) -> Optional[str]:
+    """Provider request id (Anthropic: `request-id`) from response headers."""
+    if not headers:
+        return None
+    try:
+        items = dict(headers).items()
+    except Exception:
+        return None
+    normalized = {str(k).lower(): v for k, v in items}
+    for name in ("request-id", "x-request-id",
+                 "llm_provider-request-id", "llm_provider-x-request-id"):
+        value = normalized.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _error_body(text: str):
+    """The provider's JSON error body embedded in an exception message."""
+    start = text.find("{")
+    while start != -1:
+        try:
+            return json.loads(text[start:].strip())
+        except ValueError:
+            pass
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(text[start:])
+            return obj
+        except ValueError:
+            start = text.find("{", start + 1)
+    return None
+
+
+def error_metadata(exc: Exception) -> dict:
+    """Untruncated, credential-free error details for the call record:
+    HTTP status, the provider's full error body (with error_code) and the
+    provider request id. Logging only; does not change any request."""
+    full = _redact(f"{type(exc).__name__}: {exc}")
+    meta = {"error_message_full": full}
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        meta["error_status"] = status
+    body = _error_body(full)
+    if body is not None:
+        meta["error_body"] = body
+    headers = getattr(exc, "litellm_response_headers", None)
+    if headers is None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None)
+    request_id = _request_id_from_headers(headers)
+    if request_id:
+        meta["provider_request_id_header"] = request_id
+    return meta
+
+
+def response_metadata(response, message) -> dict:
+    """Raw Anthropic stop_reason / stop_details (refusal category and
+    explanation) and the provider request id, which LiteLLM otherwise
+    folds into finish_reason='content_filter' and its own chatcmpl id."""
+    meta = {}
+    fields = getattr(message, "provider_specific_fields", None) or {}
+    if isinstance(fields, dict):
+        if fields.get("stop_reason") is not None:
+            meta["provider_stop_reason"] = fields["stop_reason"]
+        if fields.get("stop_details") is not None:
+            meta["stop_details"] = fields["stop_details"]
+    refusal = getattr(message, "refusal", None)
+    if isinstance(refusal, str) and refusal:
+        meta["refusal_explanation"] = refusal
+    hidden = getattr(response, "_hidden_params", None) or {}
+    headers = hidden.get("additional_headers") if isinstance(hidden, dict) else None
+    request_id = _request_id_from_headers(headers)
+    if request_id:
+        meta["provider_request_id_header"] = request_id
+    return meta
+
+
 def build_completion_kwargs(request: ModelRequest, api_key: str, timeout: int) -> dict:
     """Map GenerationConfig onto litellm.completion kwargs (only fields
     that were explicitly requested)."""
@@ -147,6 +240,7 @@ class LiteLLMProvider:
                 error_message=_sanitize_error_message(exc),
                 retryable=category in _RETRYABLE,
                 latency_ms=latency_ms,
+                provider_metadata=error_metadata(exc),
             )
 
     @staticmethod
@@ -182,7 +276,10 @@ class LiteLLMProvider:
         cost = CostInfo.unavailable()
         try:
             usd = litellm.completion_cost(completion_response=response)
-            if usd is not None:
+            # LiteLLM returns 0.0 (not an error) for models missing from its
+            # price map; a zero estimate for a billed call is "unknown".
+            billed_tokens = (usage.input_tokens or 0) + (usage.output_tokens or 0)
+            if usd is not None and not (float(usd) == 0.0 and billed_tokens > 0):
                 cost = CostInfo.estimated(
                     float(usd), CostSource.PRICING_TABLE_ESTIMATE
                 )
@@ -191,6 +288,7 @@ class LiteLLMProvider:
 
         text = None
         finish_reason = None
+        message = None
         choices = getattr(response, "choices", None)
         if choices:
             message = getattr(choices[0], "message", None)
@@ -208,6 +306,7 @@ class LiteLLMProvider:
             provider_request_id=getattr(response, "id", None),
             finish_reason=finish_reason,
             latency_ms=latency_ms,
+            provider_metadata=response_metadata(response, message),
         )
         if text is None or not str(text).strip():
             result.ok = False

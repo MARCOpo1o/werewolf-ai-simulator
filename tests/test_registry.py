@@ -48,6 +48,12 @@ class ResolveTests(unittest.TestCase):
             "gpt_nano": ("openai/gpt-5.4-nano-2026-03-17",
                          ("OPENAI_API_KEY",)),
             "gpt_luna": ("openai/gpt-5.6-luna", ("OPENAI_API_KEY",)),
+            "claude_haiku55": ("anthropic/claude-haiku-5-5", ("ANTHROPIC_API_KEY",)),
+            "claude_sonnet56": ("anthropic/claude-sonnet-5-6", ("ANTHROPIC_API_KEY",)),
+            "claude_opus56": ("anthropic/claude-opus-5-6", ("ANTHROPIC_API_KEY",)),
+            "gpt6_luna": ("openai/gpt-6-luna", ("OPENAI_API_KEY",)),
+            "gpt62_sol": ("openai/gpt-6.2-sol", ("OPENAI_API_KEY",)),
+            "gpt63_astra": ("openai/gpt-6.3-astra", ("OPENAI_API_KEY",)),
         }
         for alias, (model, key_env) in cases.items():
             spec = resolve(alias)

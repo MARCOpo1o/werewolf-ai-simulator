@@ -370,8 +370,10 @@ class GameEngine:
         if self.state.winner is not None:
             self.close()
             return {"done": True, "winner": self.state.winner}
+        # Set once, so events of a skipped phase (a night kill when no seer is
+        # alive) are returned together with the next phase.
+        event_start_idx = len(self.state.events)
         while True:
-            event_start_idx = len(self.state.events)
             phase_name = self.PHASE_ORDER[self._phase_index]
             should_return_phase = True
 

@@ -239,7 +239,7 @@ function renderBeliefChart(trajectories, checkpoints, observer) {
         title.textContent = `${checkpoint.status} checkpoint`;
         marker.append(title); svg.append(marker);
     });
-    const colors = ['#60a5fa', '#f87171', '#34d399', '#c084fc', '#fbbf24', '#22d3ee', '#fb7185'];
+    const colors = ['#2f6fd0', '#b3203a', '#0d7443', '#7a4fc0', '#c97a10', '#0f8296', '#c2468a'];
     const targets = [...new Set(points.map(item => item.target_id))].sort((a, b) => a - b);
     targets.forEach((target, targetIndex) => {
         const targetPoints = points.filter(item => item.target_id === target);
@@ -262,7 +262,7 @@ function renderBeliefChart(trajectories, checkpoints, observer) {
                 cx: xx, cy: yy, r: point.snapshot_valid ? 4 : 6,
                 class: `chart-point ${point.snapshot_valid ? 'valid' : 'invalid'}`,
                 fill: point.snapshot_valid ? color : 'none',
-                stroke: point.snapshot_valid ? color : '#fb7185',
+                stroke: point.snapshot_valid ? color : '#b3203a',
             }));
         });
         flushSegment();

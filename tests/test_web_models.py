@@ -209,6 +209,14 @@ class HealthCheckTests(unittest.TestCase):
         self.assertFalse(body["checks"]["json_valid"])
         self.assertTrue(body["checks"]["model_match"])
 
+    def test_json_in_markdown_fence_is_accepted(self):
+        provider = FakeProvider(results=[success_result(
+            text='```json\n{"health": "ok"}\n```', resolved_model="gpt-5.4-nano-2026-03-17",
+        )])
+        with mock.patch("werewolf.web.services.build_provider", return_value=ready_build(provider)):
+            body, _ = health_check("gpt_nano", {})
+        self.assertEqual(body["status"], "ready")
+
     def test_wrong_json_shapes_and_objects_fail_contract(self):
         for text in ('[]', '"hello"', '{"error": "model unavailable"}'):
             provider = FakeProvider(results=[success_result(
@@ -414,6 +422,7 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("Model Matchup", html)
         self.assertIn("Custom settings", html)
         self.assertIn("health-check-btn", html)
+        self.assertIn("/static/pixel.js", html)
         javascript = (
             Path(__file__).parents[1] / "werewolf" / "web" / "static" / "app.js"
         ).read_text(encoding="utf-8")

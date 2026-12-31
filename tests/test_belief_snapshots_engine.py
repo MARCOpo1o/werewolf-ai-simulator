@@ -45,6 +45,28 @@ class EngineSnapshotTests(unittest.TestCase):
                 rows = [json.loads(line) for line in f if line.strip()]
             return winner, rows, provider
 
+    def test_phase_events_cover_every_event_without_a_seer(self):
+        provider = FakeProvider(
+            default=success_result(full_beliefs_response(), cost_ticks=100)
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = GameEngine(
+                n_players=5, n_wolves=1, n_seers=0, seed=11,
+                output_dir=tmpdir, api_key="", provider=provider,
+                transcript_enabled=False, show_all_channels=False,
+            )
+            before = len(engine.state.events)
+            returned = []
+            while True:
+                result = engine.run_next_phase()
+                returned.extend(result["phase_events"])
+                if result["done"]:
+                    break
+            self.assertEqual(returned, engine.state.events[before:])
+            self.assertIn("death_announcement", {
+                e["type"] if isinstance(e, dict) else e.type for e in returned
+            })
+
     def test_snapshots_emitted_and_moderator_only(self):
         winner, rows, provider = self._run()
         self.assertIn(winner, {"wolf", "village"})
