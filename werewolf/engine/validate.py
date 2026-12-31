@@ -176,7 +176,7 @@ def validate_say(
         if message and not isinstance(message, str):
             try:
                 truncate_text(message, limit)
-            except TypeError:
+            except (TypeError, KeyError):
                 return False, f'Message in "say.{channel}" must be text'
 
     return True, None
