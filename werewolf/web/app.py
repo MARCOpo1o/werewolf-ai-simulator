@@ -207,6 +207,13 @@ def advance_phase():
         })
 
 
+def _active_game_id() -> str | None:
+    with _game_lock:
+        if game_engine is None or game_engine.state.winner is not None:
+            return None
+        return game_engine.state.game_id
+
+
 @app.route("/api/games")
 def list_games():
     try:
@@ -214,11 +221,9 @@ def list_games():
     except ValueError:
         return jsonify({"error": "limit must be an integer"}), 400
     cursor = request.args.get("cursor")
-    with _game_lock:
-        active_game_id = game_engine.state.game_id if game_engine else None
     try:
         return jsonify(game_repository.list_games(
-            limit=limit, cursor=cursor, active_game_id=active_game_id,
+            limit=limit, cursor=cursor, active_game_id=_active_game_id(),
         ))
     except InvalidCursor as exc:
         return jsonify({"error": str(exc)}), 400
@@ -230,11 +235,9 @@ def get_game_report(game_id: str):
     if raw_private not in {"true", "false"}:
         return jsonify({"error": "include_private must be true or false"}), 400
     include_private = raw_private == "true"
-    with _game_lock:
-        active_game_id = game_engine.state.game_id if game_engine else None
     try:
         report = load_full_report(
-            game_repository, game_id, active_game_id=active_game_id,
+            game_repository, game_id, active_game_id=_active_game_id(),
         )
     except InvalidGameId:
         report = None
