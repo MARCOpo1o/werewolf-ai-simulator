@@ -463,6 +463,7 @@ class WebApiTests(unittest.TestCase):
     def test_advance_retries_malformed_say_and_advances_phase(self):
         provider = FakeProvider(results=[
             success_result({"say": "Let's pick a target"}),
+            success_result({"say": {"werewolf": 42}}),
             success_result({"say": {"werewolf": "Let's pick a target"}}),
         ])
         output_dir = tempfile.TemporaryDirectory()
@@ -479,7 +480,7 @@ class WebApiTests(unittest.TestCase):
         data = response.get_json()
         self.assertEqual(data["game"]["phase"], "night_wolf_chat")
         self.assertEqual(data["game"]["round"], 1)
-        self.assertEqual(provider.calls_made, 2)
+        self.assertEqual(provider.calls_made, 3)
         messages = [
             event["payload"]["text"] for event in data["result"]["phase_events"]
             if event["type"] == "message" and event["channel"] == "werewolf"

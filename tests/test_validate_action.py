@@ -1,7 +1,8 @@
 import math
 import unittest
 
-from werewolf.engine.validate import _to_int, validate_action
+from werewolf.engine.limits import PUBLIC_MESSAGE_MAX_CHARS
+from werewolf.engine.validate import _to_int, validate_action, validate_say
 
 
 class ToIntTests(unittest.TestCase):
@@ -111,6 +112,32 @@ class ToIntTests(unittest.TestCase):
             _to_int("Player abc")
 
 
+class ValidateSayTests(unittest.TestCase):
+    def test_active_speech_rejects_values_that_crash_truncation(self):
+        for action, channel in (("wolf_chat", "werewolf"), ("speak_public", "public")):
+            with self.subTest(action=action):
+                self.assertEqual(
+                    validate_say({channel: 42}, "werewolf", action),
+                    (False, f'Message in "say.{channel}" must be text'),
+                )
+        oversized = {str(i): i for i in range(PUBLIC_MESSAGE_MAX_CHARS + 1)}
+        self.assertFalse(validate_say({"public": oversized}, "villager", "speak_public")[0])
+
+    def test_active_speech_preserves_values_that_did_not_crash(self):
+        for value in ("Hello", None, "", [], {}, False, 0, ["Hello"], {"text": "Hello"}):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    validate_say({"public": value}, "villager", "speak_public"),
+                    (True, None),
+                )
+
+    def test_public_speech_ignores_inactive_werewolf_channel(self):
+        self.assertEqual(
+            validate_say({"public": "Hello", "werewolf": 42}, "werewolf", "speak_public"),
+            (True, None),
+        )
+
+
 class ValidateActionTests(unittest.TestCase):
 
     def _vote_obs(self, alive=None):
@@ -159,6 +186,10 @@ class ValidateActionTests(unittest.TestCase):
                 ok, err = validate_action(self._vote_obs(), response, None)
                 self.assertFalse(ok)
                 self.assertEqual(err, '"say" must be an object or null')
+
+    def test_vote_preserves_valid_action_with_ignored_speech_value(self):
+        response = {"action": {"vote_target": 2}, "say": {"public": 42}}
+        self.assertEqual(validate_action(self._vote_obs(), response, None), (True, None))
 
     # --- vote normalization ---
 
