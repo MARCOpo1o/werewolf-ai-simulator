@@ -59,6 +59,8 @@ header h1 {
 #status-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-left: auto; font-size: 0.8rem; }
 
 #status-bar span { padding: 0.25rem 0.6rem; background: var(--paper); border: 2px solid var(--ink); }
+#status-bar #human-player-info, .you-badge { background: #f5d87b; color: #33283a; font-weight: bold; }
+.you-badge { padding: 0 0.2rem; margin-left: 0.25rem; }
 
 main { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 
@@ -229,6 +231,22 @@ footer {
 }
 
 #controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.8rem; }
+
+#human-action-panel {
+    padding: 0.65rem 0.9rem;
+    background: var(--paper);
+    border-top: var(--pixel) solid var(--ink);
+}
+#human-action-title { margin: 0 0 0.45rem; }
+#human-action-form { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+#human-action-form input {
+    flex: 1 1 13rem;
+    min-width: 0;
+    font: inherit;
+    padding: 0.5rem;
+    border: 2px solid var(--ink);
+}
+#human-action-error { color: #982944; margin: 0.4rem 0 0; }
 
 button {
     padding: 0.6rem 1.2rem;

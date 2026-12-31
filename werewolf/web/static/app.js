@@ -42,6 +42,7 @@ async function fetchState() {
         btn.disabled = over;
         btn.textContent = over ? 'Game Over' : 'Next Phase';
         document.getElementById('autoplay-btn').disabled = over;
+        renderHumanActionPanel();
     }
     return data;
 }
@@ -71,6 +72,7 @@ async function newGame(payload) {
     btn.disabled = false;
     btn.textContent = 'Start Game';
     document.getElementById('autoplay-btn').disabled = false;
+    renderHumanActionPanel();
     return true;
 }
 
@@ -272,7 +274,12 @@ function applyPhaseResult(data) {
 
     if (data.result.done) {
         // Log what the final phase decided before the result banner covers it.
-        filterDisplayableEvents(data.result.phase_events || []).forEach(addEventToLog);
+        if (gameState.human_player_id != null) {
+            document.getElementById('event-list').replaceChildren();
+            filterDisplayableEvents(gameState.events || []).forEach(addEventToLog);
+        } else {
+            filterDisplayableEvents(data.result.phase_events || []).forEach(addEventToLog);
+        }
         revealAllDeaths();
         renderGame();
         btn.textContent = 'Game Over';
@@ -280,13 +287,26 @@ function applyPhaseResult(data) {
         showWinner();
         if (autoPlayActive) stopAutoPlay();
         document.getElementById('autoplay-btn').disabled = true;
+        renderHumanActionPanel();
         return;
     }
 
     phaseEvents = filterDisplayableEvents(data.result.phase_events || []);
     eventIndex = 0;
 
-    if (phaseEvents.length > 0) {
+    if (gameState.pending_action) {
+        if (autoPlayActive) stopAutoPlay();
+        isSteppingThroughEvents = false;
+        revealAllDeaths();
+        renderPlayers();
+        if (phaseEvents.length > 0) {
+            phaseEvents.slice(0, -1).forEach(addEventToLog);
+            eventIndex = phaseEvents.length - 1;
+            showCurrentEvent();
+        } else {
+            clearCenterDisplay();
+        }
+    } else if (phaseEvents.length > 0) {
         isSteppingThroughEvents = true;
         showCurrentEvent();
         updateButtonText();
@@ -298,6 +318,95 @@ function applyPhaseResult(data) {
         btn.textContent = 'Next Phase';
         btn.disabled = false;
         prefetchNextPhase();
+    }
+    document.getElementById('autoplay-btn').disabled = false;
+    renderHumanActionPanel();
+}
+
+const HUMAN_ACTION_PROMPTS = {
+    wolf_chat: 'Whisper to your fellow wolves',
+    choose_wolf_kill: 'Choose a player to attack',
+    seer_divine: 'Choose a player to investigate',
+    speak_public: 'Speak to the village',
+    vote: 'Vote to eliminate a player',
+    runoff_vote: 'Cast your runoff vote'
+};
+
+function renderHumanActionPanel() {
+    const pending = gameState?.pending_action;
+    const panel = document.getElementById('human-action-panel');
+    const form = document.getElementById('human-action-form');
+    const error = document.getElementById('human-action-error');
+    panel.classList.toggle('hidden', !pending);
+    form.replaceChildren();
+    error.classList.add('hidden');
+    if (!pending) return;
+
+    const advance = document.getElementById('advance-btn');
+    advance.disabled = true;
+    advance.textContent = 'Your turn';
+    document.getElementById('autoplay-btn').disabled = true;
+    const { action_type, turn_context, valid_targets, max_chars } = pending;
+    const cycle = turn_context?.discussion_cycle;
+    document.getElementById('human-action-title').textContent =
+        `Your turn: ${HUMAN_ACTION_PROMPTS[action_type]}` +
+        (cycle ? ` (${cycle}/${turn_context.total_cycles})` : '');
+
+    const actionButton = (label, action) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.onclick = () => submitHumanAction({ action_type, ...action });
+        return button;
+    };
+    form.onsubmit = event => event.preventDefault();
+    if (valid_targets) {
+        valid_targets.forEach(id => form.append(actionButton(`Player ${id}`, { target_id: id })));
+    } else {
+        const input = document.createElement('input');
+        input.required = true;
+        input.maxLength = max_chars;
+        input.placeholder = `Message (up to ${max_chars} characters)`;
+        input.setAttribute('aria-label', 'Your message');
+        const send = document.createElement('button');
+        send.type = 'submit';
+        send.textContent = 'Send';
+        form.append(input, send);
+        if (action_type === 'wolf_chat') form.append(actionButton('Skip', { skip: true }));
+        form.onsubmit = event => {
+            event.preventDefault();
+            submitHumanAction({ action_type, message: input.value });
+        };
+    }
+}
+
+async function submitHumanAction(payload) {
+    const gameId = gameState.game_id;
+    const form = document.getElementById('human-action-form');
+    const controls = [...form.elements];
+    const error = document.getElementById('human-action-error');
+    if (controls.some(control => control.disabled)) return;
+    controls.forEach(control => { control.disabled = true; });
+    error.classList.add('hidden');
+    try {
+        const response = await fetch('/api/human-action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (gameState.game_id !== gameId) return;
+        if (!response.ok) throw new Error(data.error || 'Could not submit your action');
+        if (data.game.game_id !== gameId) {
+            await fetchState();
+            return;
+        }
+        applyPhaseResult(data);
+    } catch (err) {
+        if (gameState.game_id !== gameId) return;
+        error.textContent = err.message;
+        error.classList.remove('hidden');
+        controls.forEach(control => { control.disabled = false; });
     }
 }
 
@@ -311,7 +420,7 @@ function requestPhase() {
 }
 
 function prefetchNextPhase() {
-    if (gameState?.winner) return;
+    if (gameState?.winner || gameState?.human_player_id != null) return;
     requestPhase().catch(() => {});  // reported when the phase is shown
 }
 
@@ -327,6 +436,7 @@ async function takeNextPhase() {
 }
 
 async function advancePhase() {
+    if (gameState?.pending_action) return;
     const btn = document.getElementById('advance-btn');
 
     if (isSteppingThroughEvents) {
@@ -382,7 +492,7 @@ function stopAutoPlay() {
 }
 
 function toggleAutoPlay() {
-    if (!gameState || gameState.winner) return;
+    if (!gameState || gameState.winner || gameState.pending_action) return;
     if (autoPlayActive) {
         stopAutoPlay();
         return;
@@ -426,7 +536,7 @@ function autoPlayTick() {
             return;
         }
         applyPhaseResult(data);
-        if (gameState.winner) return;
+        if (gameState.winner || !autoPlayActive) return;
         autoPlayTimer = setTimeout(autoPlayTick, autoPlayDelay());
     })();
 }
@@ -570,7 +680,7 @@ function getRoleClass(player) {
     if (!player) return '';
     if (player.role === 'werewolf') return 'wolf';
     if (player.role === 'seer') return 'seer';
-    return 'village';
+    return player.role === 'villager' ? 'village' : '';
 }
 
 function renderGame() {
@@ -585,6 +695,15 @@ function renderGame() {
         .filter(Boolean))];
     document.getElementById('model-info').textContent = activeAliases.length
         ? `Models: ${activeAliases.join(' vs ')}` : 'Model: -';
+    const human = getPlayer(gameState.human_player_id);
+    const badge = document.getElementById('human-player-info');
+    badge.classList.toggle('hidden', !human);
+    if (human) {
+        const wolves = human.role === 'werewolf'
+            ? gameState.players.filter(p => p.role === 'werewolf' && p.id !== human.id).map(p => `P${p.id}`) : [];
+        badge.textContent = `You: Player ${human.id} (${human.role})` +
+            (wolves.length ? ` · Fellow wolves: ${wolves.join(', ')}` : '');
+    }
 
     document.body.classList.toggle('night', !gameState.winner && gameState.phase.startsWith('night'));
     renderPlayers();
@@ -615,7 +734,10 @@ function renderPlayers() {
     PixelScene.update(gameState, shownDead);
     // Count what has been revealed, so the header does not spoil a pending death.
     const standing = gameState.players.filter(p => !shownDead.has(p.id));
-    const wolves = standing.filter(p => p.role === 'werewolf').length;
+    const wolves = gameState.human_player_id == null
+        ? standing.filter(p => p.role === 'werewolf').length
+        : gameState.alive_wolves + gameState.players.filter(p => !p.alive &&
+            p.role === 'werewolf' && !shownDead.has(p.id)).length;
     document.getElementById('team-counts').textContent = `Wolves: ${wolves} | Villagers: ${standing.length - wolves}`;
     const circle = document.getElementById('player-circle');
     const active = circle.querySelector('.player-card.active')?.dataset.playerId;
@@ -633,7 +755,8 @@ function renderPlayers() {
         card.style.setProperty('--sprite', `${22 * seat.unit}px`);
         const model = modelForRole(player.role);
         card.title = `Player ${player.id}, ${player.role}${model ? `, ${model}` : ''}`;
-        card.innerHTML = `<span class="player-tag"><b>P${player.id}</b><small>${player.role}</small></span>`;
+        const you = player.id === gameState.human_player_id ? '<span class="you-badge">YOU</span>' : '';
+        card.innerHTML = `<span class="player-tag"><b>P${player.id}</b>${you}<small>${player.role}</small></span>`;
         card.onclick = () => showMemoryModal(player.id);
         return card;
     }));
@@ -749,17 +872,27 @@ function hideNewGameModal() {
     document.getElementById('new-game-modal').classList.add('hidden');
 }
 
+function randomizeHumanSeed() {
+    if (document.getElementById('input-human-player').checked) {
+        document.getElementById('input-seed').value = Math.floor(Math.random() * 2 ** 32);
+    }
+}
+
+document.getElementById('input-human-player').addEventListener('change', randomizeHumanSeed);
+
 document.getElementById('new-game-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const nPlayers = parseInt(document.getElementById('input-players').value);
     const nWolves = parseInt(document.getElementById('input-wolves').value);
     const nSeers = parseInt(document.getElementById('input-seers').value);
     const seed = parseInt(document.getElementById('input-seed').value);
+    const humanPlayer = document.getElementById('input-human-player').checked;
     const payload = {
         n_players: nPlayers,
         n_wolves: nWolves,
         n_seers: nSeers,
         seed,
+        ...(humanPlayer ? { human_player: true } : {}),
         discussion_cycles: parseInt(document.getElementById('input-cycles').value, 10),
         belief_snapshots: document.getElementById('input-snapshots').checked,
         ...customPayload(),
@@ -774,7 +907,10 @@ document.getElementById('new-game-form').addEventListener('submit', async (e) =>
         };
     }
     const started = await newGame(payload);
-    if (started) hideNewGameModal();
+    if (started) {
+        hideNewGameModal();
+        randomizeHumanSeed();
+    }
 });
 
 document.querySelectorAll('input[name="game-type"]').forEach(input =>
@@ -805,6 +941,7 @@ document.addEventListener('keydown', (e) => {
     if (e.code !== 'Space' && e.code !== 'Enter') return;
     if (document.querySelector('.modal:not(.hidden)')) return;
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
+    if (e.target.closest('#human-action-panel')) return;
     if (!gameState || gameState.winner) return;
     if (e.code === 'Space') e.preventDefault();
     advancePhase();

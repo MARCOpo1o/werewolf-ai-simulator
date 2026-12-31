@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import threading
 
@@ -7,6 +8,7 @@ from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
 from werewolf.engine.game import GameEngine
 from werewolf.llm.registry import get_api_key, selectable_models
+from werewolf.reporting.parser import parse_game_log
 from werewolf.reporting.privacy import build_public_report
 from werewolf.reporting.repository import (
     GameRepository,
@@ -49,6 +51,30 @@ def _request_json_object():
             }},
         }), 400)
     return data, None
+
+
+def _game_links(state):
+    links = {"history": "/games"}
+    if state.get("human_player_id") is None or state["winner"] is not None:
+        links["report"] = f"/games/{state['game_id']}"
+    return links
+
+
+def _report_is_locked(game_id: str) -> bool:
+    # Check the persisted config as well as the live engine, so replacing
+    # or restarting a human game does not unlock an unfinished transcript.
+    path = game_repository.log_path(game_id)
+    try:
+        with path.open(encoding="utf-8") as handle:
+            config = json.loads(handle.readline())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+    if not isinstance(config, dict) or config.get("human_player_id") is None:
+        return False
+    with _game_lock:
+        if game_engine is not None and game_engine.state.game_id == game_id:
+            return game_engine.state.winner is None
+    return parse_game_log(path).outcome is None
 
 
 @app.route("/")
@@ -162,13 +188,7 @@ def new_game():
         # The active engine is valid even if its derived history cache could
         # not be refreshed. A later explicit reconciliation can rebuild it.
         app.logger.exception("New game index refresh failed")
-    return jsonify({
-        "game": state,
-        "links": {
-            "history": "/games",
-            "report": f"/games/{state['game_id']}",
-        },
-    })
+    return jsonify({"game": state, "links": _game_links(state)})
 
 
 @app.route("/api/usage")
@@ -177,6 +197,8 @@ def get_usage():
     with _game_lock:
         if game_engine is None:
             return jsonify({"error": "No game in progress", "usage": None})
+        if game_engine.human_player_id is not None and game_engine.state.winner is None:
+            return jsonify({"error": "Usage is hidden until the game ends", "usage": None}), 403
         return jsonify({
             "game_id": game_engine.state.game_id,
             "usage": game_engine.ledger.game_summary(),
@@ -185,26 +207,37 @@ def get_usage():
 
 @app.route("/api/advance", methods=["POST"])
 def advance_phase():
-    global game_engine
-
     with _game_lock:
         if game_engine is None:
             return jsonify({"error": "No game in progress"}), 400
+        if game_engine.pending_human_action is not None:
+            return jsonify({"error": "Submit the pending human action before advancing"}), 400
+        return _phase_response(game_engine.run_next_phase())
 
-        result = game_engine.run_next_phase()
-        if result.get("done"):
-            try:
-                game_repository.refresh_game(game_engine.state.game_id)
-            except Exception:
-                app.logger.exception("Completed game index refresh failed")
-        return jsonify({
-            "result": result,
-            "game": game_engine.get_state_dict(),
-            "links": {
-                "history": "/games",
-                "report": f"/games/{game_engine.state.game_id}",
-            },
-        })
+
+@app.route("/api/human-action", methods=["POST"])
+def human_action():
+    data, error_response = _request_json_object()
+    if error_response is not None:
+        return error_response
+    with _game_lock:
+        if game_engine is None:
+            return jsonify({"error": "No game in progress"}), 400
+        try:
+            result = game_engine.submit_human_action(data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return _phase_response(result)
+
+
+def _phase_response(result):
+    if result.get("done"):
+        try:
+            game_repository.refresh_game(game_engine.state.game_id)
+        except Exception:
+            app.logger.exception("Completed game index refresh failed")
+    state = game_engine.get_state_dict()
+    return jsonify({"result": result, "game": state, "links": _game_links(state)})
 
 
 @app.route("/api/games")
@@ -233,6 +266,8 @@ def get_game_report(game_id: str):
     with _game_lock:
         active_game_id = game_engine.state.game_id if game_engine else None
     try:
+        if _report_is_locked(game_id):
+            return jsonify({"error": "The report is hidden until the game ends"}), 403
         report = load_full_report(
             game_repository, game_id, active_game_id=active_game_id,
         )
@@ -255,6 +290,8 @@ def get_game_report(game_id: str):
 def download_game_log(game_id: str):
     try:
         path = game_repository.log_path(game_id)
+        if _report_is_locked(game_id):
+            return jsonify({"error": "The log is hidden until the game ends"}), 403
     except InvalidGameId:
         return jsonify({"error": "Game not found"}), 404
     if not path.exists():
