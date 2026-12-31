@@ -777,9 +777,12 @@ function formatEventForLog(event) {
     switch (event.type) {
         case 'phase_change':
             return `<strong>— ${formatPhase(event.payload.new_phase)} —</strong>`;
-        case 'message':
+        case 'message': {
             const channel = event.channel === 'werewolf' ? ' (wolf)' : '';
-            return `💬 ${pid}${channel}: "${escapeHtml(truncate(event.payload.text, 90))}"`;
+            const text = gameState?.human_player_id != null
+                ? event.payload.text : truncate(event.payload.text, 90);
+            return `💬 ${pid}${channel}: "${escapeHtml(text)}"`;
+        }
         case 'thought':
             return `💭 ${pid}: "${escapeHtml(truncate(event.payload.thought, 70))}"`;
         case 'vote':
