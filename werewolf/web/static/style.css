@@ -59,6 +59,8 @@ header h1 {
 #status-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-left: auto; font-size: 0.8rem; }
 
 #status-bar span { padding: 0.25rem 0.6rem; background: var(--paper); border: 2px solid var(--ink); }
+#status-bar #human-player-info, .you-badge { background: #f5d87b; color: #33283a; font-weight: bold; }
+.you-badge { padding: 0 0.2rem; margin-left: 0.25rem; }
 
 main { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 
@@ -174,6 +176,28 @@ main { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 .speaker-role { color: var(--text-muted); font-size: 0.8rem; }
 .display-hint { color: var(--text-muted); font-size: 0.8rem; }
 
+#live-turn-status {
+    flex-shrink: 0;
+    font-size: 0.8rem;
+    font-weight: bold;
+    color: var(--text-muted);
+}
+
+#live-turn-status::before {
+    content: '';
+    display: inline-block;
+    width: 0.55rem;
+    height: 0.55rem;
+    margin-right: 0.5rem;
+    border-radius: 50%;
+    background: var(--speech);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    #live-turn-status::before { animation: turn-pulse 1.2s ease-in-out infinite alternate; }
+    @keyframes turn-pulse { from { opacity: 0.35; } to { opacity: 1; } }
+}
+
 #dialog-text { flex: 1; overflow-y: auto; max-width: 90ch; font-size: 0.95rem; line-height: 1.5; overflow-wrap: anywhere; }
 
 #center-display.thought #dialog-text { font-style: italic; }
@@ -229,6 +253,22 @@ footer {
 }
 
 #controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.8rem; }
+
+#human-action-panel {
+    padding: 0.65rem 0.9rem;
+    background: var(--paper);
+    border-top: var(--pixel) solid var(--ink);
+}
+#human-action-title { margin: 0 0 0.45rem; }
+#human-action-form { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+#human-action-form input {
+    flex: 1 1 13rem;
+    min-width: 0;
+    font: inherit;
+    padding: 0.5rem;
+    border: 2px solid var(--ink);
+}
+#human-action-error { color: #982944; margin: 0.4rem 0 0; }
 
 button {
     padding: 0.6rem 1.2rem;

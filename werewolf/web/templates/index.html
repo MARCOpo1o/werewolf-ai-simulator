@@ -15,6 +15,7 @@
             <span id="round-info">Round: -</span>
             <span id="phase-info">Phase: Setup</span>
             <span id="team-counts">Wolves: - | Villagers: -</span>
+            <span id="human-player-info" class="hidden"></span>
         </div>
     </header>
 
@@ -32,6 +33,11 @@
                     <div id="dialog-text">Choose New Game to seat the players around the table.</div>
                 </div>
             </div>
+            <section id="human-action-panel" class="hidden" aria-labelledby="human-action-title">
+                <h3 id="human-action-title"></h3>
+                <form id="human-action-form"></form>
+                <p id="human-action-error" class="hidden" role="alert"></p>
+            </section>
         </section>
 
         <aside id="event-log">
@@ -94,6 +100,9 @@
                     <label>Wolves<input type="number" id="input-wolves" value="2" min="1" max="5"></label>
                     <label>Seers<input type="number" id="input-seers" value="1" min="0" max="1"></label>
                     <label>Seed<input type="number" id="input-seed" value="42"></label>
+                </div>
+                <div class="toggle-row">
+                    <label><input type="checkbox" id="input-human-player" name="human_player"> Play as a player (random role)</label>
                 </div>
 
                 <details id="custom-settings" class="custom-settings">

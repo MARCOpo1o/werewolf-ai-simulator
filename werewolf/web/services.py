@@ -38,6 +38,7 @@ class ParsedGameRequest:
     reasoning_override: Optional[str]
     discussion_cycles: int
     belief_snapshots: bool
+    human_player: bool = False
 
 
 _GENERATION_FIELDS = {
@@ -156,6 +157,9 @@ def parse_game_request(data: Any) -> ParsedGameRequest:
     if not isinstance(snapshots, bool):
         errors["belief_snapshots"] = _error("invalid_type", "belief_snapshots must be a boolean")
         snapshots = True
+    human_player = data.get("human_player", False)
+    if not isinstance(human_player, bool):
+        errors["human_player"] = _error("invalid_type", "human_player must be a boolean")
 
     if not 4 <= n_players <= 15:
         errors["n_players"] = _error("out_of_range", "n_players must be between 4 and 15")
@@ -205,6 +209,7 @@ def parse_game_request(data: Any) -> ParsedGameRequest:
         model=model, role_models=role_models, generation=generation,
         reasoning_override=override, discussion_cycles=discussion_cycles,
         belief_snapshots=snapshots,
+        human_player=human_player,
     )
 
 
@@ -242,6 +247,7 @@ def create_engine_from_payload(data: Any) -> GameEngine:
         generation_config=parsed.generation,
         reasoning_override=parsed.reasoning_override,
         discussion_cycles=parsed.discussion_cycles,
+        human_player=parsed.human_player,
     )
     if parsed.role_models:
         role_providers = {

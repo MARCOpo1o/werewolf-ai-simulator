@@ -150,7 +150,7 @@ class ReportApiTests(unittest.TestCase):
 
     def test_history_overlays_active_without_persisting_it(self):
         self.web_app.game_engine = SimpleNamespace(
-            state=SimpleNamespace(game_id=self.game_id)
+            state=SimpleNamespace(game_id=self.game_id, winner=None)
         )
         response = self.client.get("/api/games")
         self.assertEqual(response.status_code, 200)
@@ -171,7 +171,7 @@ class ReportApiTests(unittest.TestCase):
             "model_alias": "model",
         }) + "\n", encoding="utf-8")
         engine = mock.Mock()
-        engine.state = SimpleNamespace(game_id=new_game_id)
+        engine.state = SimpleNamespace(game_id=new_game_id, winner=None)
         engine.get_state_dict.return_value = {"game_id": new_game_id}
         with mock.patch.object(
             self.web_app, "create_engine_from_payload", return_value=engine,

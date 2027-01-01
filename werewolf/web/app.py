@@ -1,12 +1,15 @@
+import json
 from pathlib import Path
+from queue import Empty, Queue
 import threading
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, render_template, send_file
+from flask import Flask, Response, jsonify, request, render_template, send_file, stream_with_context
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
-from werewolf.engine.game import GameEngine
+from werewolf.engine.game import GameEngine, GameInputError
 from werewolf.llm.registry import get_api_key, selectable_models
+from werewolf.reporting.parser import parse_game_log
 from werewolf.reporting.privacy import build_public_report
 from werewolf.reporting.repository import (
     GameRepository,
@@ -51,6 +54,36 @@ def _request_json_object():
     return data, None
 
 
+def _game_links(state):
+    links = {"history": "/games"}
+    if state.get("human_player_id") is None or state["winner"] is not None:
+        links["report"] = f"/games/{state['game_id']}"
+    return links
+
+
+def _active_game_id():
+    if game_engine is not None and game_engine.state.winner is None:
+        return game_engine.state.game_id
+    return None
+
+
+def _report_is_locked(game_id: str) -> bool:
+    # Check the persisted config as well as the live engine, so replacing
+    # or restarting a human game does not unlock an unfinished transcript.
+    path = game_repository.log_path(game_id)
+    try:
+        with path.open(encoding="utf-8") as handle:
+            config = json.loads(handle.readline())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+    if not isinstance(config, dict) or config.get("human_player_id") is None:
+        return False
+    with _game_lock:
+        if game_engine is not None and game_engine.state.game_id == game_id:
+            return game_engine.state.winner is None
+    return parse_game_log(path).outcome is None
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -77,7 +110,11 @@ def get_state():
     with _game_lock:
         if game_engine is None:
             return jsonify({"error": "No game in progress", "game": None})
-        return jsonify({"game": game_engine.get_state_dict()})
+        state = game_engine.get_state_dict()
+        payload = {"game": state}
+        if state.get("human_player_id") is not None:
+            payload["links"] = _game_links(state)
+        return jsonify(payload)
 
 
 @app.route("/api/models")
@@ -162,13 +199,7 @@ def new_game():
         # The active engine is valid even if its derived history cache could
         # not be refreshed. A later explicit reconciliation can rebuild it.
         app.logger.exception("New game index refresh failed")
-    return jsonify({
-        "game": state,
-        "links": {
-            "history": "/games",
-            "report": f"/games/{state['game_id']}",
-        },
-    })
+    return jsonify({"game": state, "links": _game_links(state)})
 
 
 @app.route("/api/usage")
@@ -177,6 +208,8 @@ def get_usage():
     with _game_lock:
         if game_engine is None:
             return jsonify({"error": "No game in progress", "usage": None})
+        if game_engine.human_player_id is not None and game_engine.state.winner is None:
+            return jsonify({"error": "Usage is hidden until the game ends", "usage": None}), 403
         return jsonify({
             "game_id": game_engine.state.game_id,
             "usage": game_engine.ledger.game_summary(),
@@ -185,26 +218,101 @@ def get_usage():
 
 @app.route("/api/advance", methods=["POST"])
 def advance_phase():
-    global game_engine
-
     with _game_lock:
         if game_engine is None:
             return jsonify({"error": "No game in progress"}), 400
+        if game_engine.pending_human_action is not None:
+            return jsonify({"error": "Submit the pending human action before advancing"}), 400
+        return _phase_response(game_engine.run_next_phase())
 
-        result = game_engine.run_next_phase()
-        if result.get("done"):
+
+@app.route("/api/human-action", methods=["POST"])
+def human_action():
+    data, error_response = _request_json_object()
+    if error_response is not None:
+        return error_response
+    with _game_lock:
+        if game_engine is None:
+            return jsonify({"error": "No game in progress"}), 400
+        try:
+            result = game_engine.submit_human_action(data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return _phase_response(result)
+
+
+def _phase_response(result):
+    return jsonify(_phase_payload(result))
+
+
+def _phase_payload(result):
+    if result.get("done"):
+        try:
+            game_repository.refresh_game(game_engine.state.game_id)
+        except Exception:
+            app.logger.exception("Completed game index refresh failed")
+    state = game_engine.get_state_dict()
+    return {"result": result, "game": state, "links": _game_links(state)}
+
+
+@app.route("/api/advance/stream", methods=["POST"])
+def advance_phase_stream():
+    return _stream_phase()
+
+
+@app.route("/api/human-action/stream", methods=["POST"])
+def human_action_stream():
+    data, error_response = _request_json_object()
+    error = error_response[0].get_json()["error"] if error_response is not None else None
+    return _stream_phase(data, validation_error=error)
+
+
+def _stream_phase(payload=None, *, validation_error=None):
+    engine = game_engine
+    frames = Queue()
+
+    def run_step():
+        try:
+            with _game_lock:
+                if engine is None:
+                    raise GameInputError("No game in progress")
+                if engine is not game_engine:
+                    raise GameInputError("The active game has changed")
+                if engine.human_player_id is None:
+                    raise GameInputError("Live turn streaming is only available in human mode")
+                if payload is None:
+                    if engine.pending_human_action is not None:
+                        raise GameInputError("Submit the pending human action before advancing")
+                    result = engine.run_next_phase(on_progress=frames.put)
+                else:
+                    result = engine.submit_human_action(payload, on_progress=frames.put)
+                frames.put({"type": "complete", **_phase_payload(result)})
+        except GameInputError as exc:
+            frames.put({"type": "error", "error": str(exc)})
+        except Exception:
+            app.logger.exception("Live game phase failed")
+            frames.put({"type": "error", "error": "Could not complete the game phase"})
+
+    @stream_with_context
+    def generate():
+        if validation_error is not None:
+            yield f"data: {json.dumps({'type': 'error', 'error': validation_error})}\n\n"
+            return
+        threading.Thread(target=run_step, daemon=True).start()
+        while True:
             try:
-                game_repository.refresh_game(game_engine.state.game_id)
-            except Exception:
-                app.logger.exception("Completed game index refresh failed")
-        return jsonify({
-            "result": result,
-            "game": game_engine.get_state_dict(),
-            "links": {
-                "history": "/games",
-                "report": f"/games/{game_engine.state.game_id}",
-            },
-        })
+                frame = frames.get(timeout=10)
+            except Empty:
+                yield ": keep-alive\n\n"
+                continue
+            yield f"data: {json.dumps(frame)}\n\n"
+            if frame["type"] in {"complete", "error"}:
+                return
+
+    return Response(generate(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    })
 
 
 @app.route("/api/games")
@@ -215,7 +323,7 @@ def list_games():
         return jsonify({"error": "limit must be an integer"}), 400
     cursor = request.args.get("cursor")
     with _game_lock:
-        active_game_id = game_engine.state.game_id if game_engine else None
+        active_game_id = _active_game_id()
     try:
         return jsonify(game_repository.list_games(
             limit=limit, cursor=cursor, active_game_id=active_game_id,
@@ -231,8 +339,10 @@ def get_game_report(game_id: str):
         return jsonify({"error": "include_private must be true or false"}), 400
     include_private = raw_private == "true"
     with _game_lock:
-        active_game_id = game_engine.state.game_id if game_engine else None
+        active_game_id = _active_game_id()
     try:
+        if _report_is_locked(game_id):
+            return jsonify({"error": "The report is hidden until the game ends"}), 403
         report = load_full_report(
             game_repository, game_id, active_game_id=active_game_id,
         )
@@ -255,6 +365,8 @@ def get_game_report(game_id: str):
 def download_game_log(game_id: str):
     try:
         path = game_repository.log_path(game_id)
+        if _report_is_locked(game_id):
+            return jsonify({"error": "The log is hidden until the game ends"}), 403
     except InvalidGameId:
         return jsonify({"error": "Game not found"}), 404
     if not path.exists():

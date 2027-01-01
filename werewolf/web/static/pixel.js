@@ -73,6 +73,11 @@ const PixelScene = (() => {
             rows = patch(PERSON, HOOD);
             if (back) rows = patch(rows, HOOD_BACK);
             Object.assign(pal, { c: '#6f5ba8', C: '#54438a', b: '#e6bd55', p: '#38324e' });
+        } else if (role === 'unknown') {
+            rows = patch(PERSON, HOOD);
+            if (back) rows = patch(rows, HOOD_BACK);
+            Object.assign(pal, { q: '#646875', Q: '#50535f', y: '#777b8a', c: '#747887',
+                C: '#5a5e69', b: '#444753', p: '#383b46' });
         } else {
             rows = patch(PERSON, STYLES[id % STYLES.length]);
             if (back) rows = patch(rows, PERSON_BACK);
