@@ -321,6 +321,56 @@ class HumanApiTests(unittest.TestCase):
                     self.assertTrue(frames[0]["error"])
                 self.assertEqual(self.client.get("/api/state").json["game"], pending)
 
+    def test_vote_that_ends_human_game_immediately_unlocks_completed_report(self):
+        human_id = 3
+        provider = GameProvider(first_votes={pid: human_id for pid in (0, 1, 2, 4)})
+        game = self.start_game(human_id, provider)
+        game_id = game["game_id"]
+        report_page = f"/games/{game_id}"
+        report_api = f"/api{report_page}/report"
+
+        self.assertEqual(self.client.get("/api/games").json["games"][0]["display_status"], "active")
+        self.assertEqual(self.client.get(report_api).status_code, 403)
+        self.assertNotIn("report", self.client.get("/api/state").json["links"])
+
+        for _ in range(12):
+            pending = game["pending_action"]
+            if pending and pending["action_type"] == "vote":
+                break
+            if pending:
+                self.assertEqual(pending["action_type"], "speak_public")
+                response = self.client.post("/api/human-action/stream", json={
+                    "action_type": "speak_public", "message": "I have no evidence yet.",
+                })
+            else:
+                response = self.client.post("/api/advance/stream")
+            game = self.assert_stream_phase(game, response)["game"]
+        else:
+            self.fail("The human did not reach the vote")
+
+        response = self.client.post("/api/human-action/stream", json={
+            "action_type": "vote", "target_id": pending["valid_targets"][0],
+        })
+        completed = self.assert_stream_phase(game, response)
+        self.assertTrue(completed["result"]["done"])
+        self.assertFalse(completed["game"]["players"][human_id]["alive"])
+        self.assertTrue(any(
+            event["type"] == "elimination" and event["payload"]["eliminated_id"] == human_id
+            for event in completed["result"]["phase_events"]
+        ))
+        self.assertTrue(self.web.game_engine.logger.file.closed)
+        self.assertEqual(completed["links"]["report"], report_page)
+        self.assertEqual(self.client.get("/api/state").json["links"]["report"], report_page)
+        history = self.client.get("/api/games").json["games"][0]
+        self.assertEqual(history["game_id"], game_id)
+        self.assertEqual(history["display_status"], "completed")
+        self.assertEqual(history["completion_status"], "completed")
+        response = self.client.get(report_api)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["overview"]["display_status"], "completed")
+        self.assertEqual(response.json["overview"]["completion_status"], "completed")
+        self.assertEqual(self.client.get(report_page).status_code, 200)
+
     def test_playthrough_as_villager_werewolf_and_seer(self):
         for human_id, role in ((3, "villager"), (0, "werewolf"), (2, "seer")):
             with self.subTest(role=role):

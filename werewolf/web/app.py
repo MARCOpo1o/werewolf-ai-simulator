@@ -61,6 +61,12 @@ def _game_links(state):
     return links
 
 
+def _active_game_id():
+    if game_engine is not None and game_engine.state.winner is None:
+        return game_engine.state.game_id
+    return None
+
+
 def _report_is_locked(game_id: str) -> bool:
     # Check the persisted config as well as the live engine, so replacing
     # or restarting a human game does not unlock an unfinished transcript.
@@ -104,7 +110,11 @@ def get_state():
     with _game_lock:
         if game_engine is None:
             return jsonify({"error": "No game in progress", "game": None})
-        return jsonify({"game": game_engine.get_state_dict()})
+        state = game_engine.get_state_dict()
+        payload = {"game": state}
+        if state.get("human_player_id") is not None:
+            payload["links"] = _game_links(state)
+        return jsonify(payload)
 
 
 @app.route("/api/models")
@@ -313,7 +323,7 @@ def list_games():
         return jsonify({"error": "limit must be an integer"}), 400
     cursor = request.args.get("cursor")
     with _game_lock:
-        active_game_id = game_engine.state.game_id if game_engine else None
+        active_game_id = _active_game_id()
     try:
         return jsonify(game_repository.list_games(
             limit=limit, cursor=cursor, active_game_id=active_game_id,
@@ -329,7 +339,7 @@ def get_game_report(game_id: str):
         return jsonify({"error": "include_private must be true or false"}), 400
     include_private = raw_private == "true"
     with _game_lock:
-        active_game_id = game_engine.state.game_id if game_engine else None
+        active_game_id = _active_game_id()
     try:
         if _report_is_locked(game_id):
             return jsonify({"error": "The report is hidden until the game ends"}), 403
