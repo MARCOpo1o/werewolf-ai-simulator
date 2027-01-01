@@ -63,7 +63,16 @@ def get_code_commit() -> Optional[str]:
     return _CODE_COMMIT or None
 
 
+class GameInputError(ValueError):
+    pass
+
+
 class GameEngine:
+    NIGHT_PROGRESS = {
+        "night_wolf_chat": ("werewolf", "is whispering…", "The wolves are whispering…"),
+        "night_wolf_kill": ("werewolf", "is choosing a target…", "The wolves are choosing their target…"),
+        "night_seer": ("seer_private", "is inspecting…", "The seer is inspecting…"),
+    }
     HUMAN_TARGET_FIELDS = {
         "choose_wolf_kill": "kill_target",
         "seer_divine": "divine_target",
@@ -180,6 +189,8 @@ class GameEngine:
         )
 
         self.logger = JSONLLogger(output_dir, self.state.game_id)
+        self._log_event = self.logger.log_event
+        self._on_progress = None
         try:
             self.ledger = ledger or UsageLedger(sink=self.logger.log_llm_call)
             run_context = {
@@ -389,7 +400,7 @@ class GameEngine:
         self.close()
         return self.state.winner
 
-    def run_next_phase(self) -> dict:
+    def run_next_phase(self, on_progress=None) -> dict:
         """Run a single phase and return phase events. Used by web UI."""
         if self.pending_human_action is not None:
             return self._phase_result([])
@@ -397,31 +408,42 @@ class GameEngine:
             self.close()
             return {"done": True, "winner": self.state.winner, **self._human_turn_state()}
         self._phase_steps = self._run_phase_steps()
-        return self._resume_phase()
+        return self._resume_phase(on_progress=on_progress)
 
-    def submit_human_action(self, payload: dict) -> dict:
+    def submit_human_action(self, payload: dict, on_progress=None) -> dict:
         pending = self.pending_human_action
         if pending is None:
-            raise ValueError("No human action is pending")
+            raise GameInputError("No human action is pending")
         if not isinstance(payload, dict) or payload.get("action_type") != pending["action_type"]:
-            raise ValueError(f"Expected action_type {pending['action_type']}")
+            raise GameInputError(f"Expected action_type {pending['action_type']}")
 
         action_type = pending["action_type"]
         response = {}
         if action_type in self.HUMAN_TARGET_FIELDS:
             target = payload.get("target_id")
             if type(target) is not int or target not in pending["valid_targets"]:
-                raise ValueError("Choose a valid target")
+                raise GameInputError("Choose a valid target")
             response["action"] = {self.HUMAN_TARGET_FIELDS[action_type]: target}
         elif action_type != "wolf_chat" or payload.get("skip") is not True:
             message = payload.get("message")
             if not isinstance(message, str) or not message.strip():
-                raise ValueError("Enter a message")
+                raise GameInputError("Enter a message")
             channel = "werewolf" if action_type == "wolf_chat" else "public"
             response["say"] = {channel: message}
-        return self._resume_phase(response)
+        return self._resume_phase(response, on_progress)
 
-    def _resume_phase(self, response=None) -> dict:
+    def _resume_phase(self, response=None, on_progress=None) -> dict:
+        if on_progress is None or self.human_player_id is None:
+            return self._drive_phase(response)
+        self._on_progress = on_progress
+        self._log_event = self._log_progress_event
+        try:
+            return self._drive_phase(response)
+        finally:
+            self._on_progress = None
+            self._log_event = self.logger.log_event
+
+    def _drive_phase(self, response) -> dict:
         event_start_idx = len(self.state.events)
         try:
             self.pending_human_action = self._phase_steps.send(response)
@@ -430,6 +452,27 @@ class GameEngine:
             self._phase_steps = None
             return self._phase_result(self.state.events[event_start_idx:], result.value)
         return self._phase_result(self.state.events[event_start_idx:])
+
+    def _log_progress_event(self, event):
+        self.logger.log_event(event)
+        if self._visible_events([event]):
+            self._on_progress({"type": "event", "event": event})
+
+    def _report_thinking(self, player_id):
+        phase = self.state.phase
+        if phase in self.NIGHT_PROGRESS:
+            channel, label, hidden_label = self.NIGHT_PROGRESS[phase]
+            if not can_see_channel(self.players[self.human_player_id].role, channel):
+                player_id, label = None, hidden_label
+        elif phase == "day_assess":
+            player_id, label = None, "Players are reflecting…"
+        elif phase == "day_vote":
+            label = "is deciding their vote…"
+        else:
+            label = "is thinking…"
+        self._on_progress({
+            "type": "thinking", "player_id": player_id, "phase": phase, "label": label,
+        })
 
     def _human_turn_state(self) -> dict:
         if self.human_player_id is None:
@@ -615,7 +658,7 @@ class GameEngine:
     def _set_phase(self, phase: str):
         self.state.phase = phase
         event = create_phase_event(self.state, phase)
-        self.logger.log_event(event)
+        self._log_event(event)
 
     @staticmethod
     def _finish_ai_steps(steps):
@@ -669,7 +712,7 @@ class GameEngine:
                     self.state, wolf.id, response["thought"],
                     source_call_id=source_call_id,
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             if response.get("say") and response["say"].get("werewolf"):
@@ -681,7 +724,7 @@ class GameEngine:
                     truncated_from=truncated_from,
                     source_call_id=source_call_id,
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             update_player_seen_index(self.state, wolf.id)
@@ -700,7 +743,7 @@ class GameEngine:
                     self.state, wolf.id, response["thought"],
                     source_call_id=source_call_id,
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             action = response.get("action", {})
@@ -724,7 +767,7 @@ class GameEngine:
             self.state, victim_id, kill_votes,
             vote_source_call_ids=vote_source_call_ids,
         )
-        self.logger.log_event(event)
+        self._log_event(event)
 
         return victim_id
 
@@ -738,7 +781,7 @@ class GameEngine:
                 self.state, seer_id, response["thought"],
                 source_call_id=source_call_id,
             )
-            self.logger.log_event(event)
+            self._log_event(event)
             self.transcript.print_event(event, self.players)
 
         action = response.get("action", {})
@@ -751,7 +794,7 @@ class GameEngine:
                 self.state, seer_id, target_id, is_werewolf,
                 source_call_id=source_call_id,
             )
-            self.logger.log_event(event)
+            self._log_event(event)
             self.transcript.print_event(event, self.players)
 
         update_player_seen_index(self.state, seer_id)
@@ -795,7 +838,7 @@ class GameEngine:
                         source_call_id=source_call_id,
                         discussion_cycle=cycle,
                     )
-                    self.logger.log_event(event)
+                    self._log_event(event)
                     self.transcript.print_event(event, self.players)
 
                 if response.get("say") and response["say"].get("public"):
@@ -812,7 +855,7 @@ class GameEngine:
                         source_call_id=source_call_id,
                         discussion_cycle=cycle,
                     )
-                    self.logger.log_event(event)
+                    self._log_event(event)
                     self.transcript.print_event(event, self.players)
 
                 update_player_seen_index(self.state, player_id)
@@ -840,7 +883,7 @@ class GameEngine:
                     self.state, player.id, response["thought"],
                     source_call_id=source_call_id,
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             self._emit_belief_snapshot(
@@ -865,7 +908,7 @@ class GameEngine:
             self.state, player_id, snapshot.to_payload(),
             source_call_id=source_call_id,
         )
-        self.logger.log_event(event)
+        self._log_event(event)
 
     def _day_vote(self):
         alive_players = self.state.get_alive_players()
@@ -881,7 +924,7 @@ class GameEngine:
                     self.state, player.id, response["thought"],
                     source_call_id=source_call_id,
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             if self.belief_snapshots and player.id != self.human_player_id:
@@ -901,7 +944,7 @@ class GameEngine:
                     source_call_id=source_call_id,
                     vote_stage="main",
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             update_player_seen_index(self.state, player.id)
@@ -917,7 +960,7 @@ class GameEngine:
             event = create_runoff_announcement_event(
                 self.state, candidates, dict(vote_counts)
             )
-            self.logger.log_event(event)
+            self._log_event(event)
             self.transcript.print_event(event, self.players)
 
             eliminated_id, final_vote_counts = yield from self._runoff_vote(candidates)
@@ -931,7 +974,7 @@ class GameEngine:
         event = create_elimination_event(
             self.state, eliminated_id, eliminated_role, final_vote_counts
         )
-        self.logger.log_event(event)
+        self._log_event(event)
         self.transcript.print_event(event, self.players)
 
         return eliminated_id
@@ -953,7 +996,7 @@ class GameEngine:
                     self.state, player.id, response["thought"],
                     source_call_id=source_call_id,
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             action = response.get("action", {})
@@ -965,14 +1008,14 @@ class GameEngine:
                     source_call_id=source_call_id,
                     vote_stage="runoff",
                 )
-                self.logger.log_event(event)
+                self._log_event(event)
                 self.transcript.print_event(event, self.players)
 
             update_player_seen_index(self.state, player.id)
 
         if not votes:
             event = create_no_elimination_event(self.state, candidates)
-            self.logger.log_event(event)
+            self._log_event(event)
             self.transcript.print_event(event, self.players)
             return None, {}
 
@@ -984,7 +1027,7 @@ class GameEngine:
             return runoff_winners[0], dict(vote_counts)
 
         event = create_no_elimination_event(self.state, runoff_winners)
-        self.logger.log_event(event)
+        self._log_event(event)
         self.transcript.print_event(event, self.players)
         return None, {}
 
@@ -998,7 +1041,7 @@ class GameEngine:
         event = create_death_announcement_event(
             self.state, player_id, player.role, cause
         )
-        self.logger.log_event(event)
+        self._log_event(event)
         self.transcript.print_event(event, self.players)
 
     def _get_agent_action(
@@ -1012,6 +1055,8 @@ class GameEngine:
         def fallback(obs):
             return get_fallback_action(obs, self.rng)
 
+        if self._on_progress is not None:
+            self._report_thinking(player_id)
         return agent.act(
             observation, validator, fallback, self.rng,
             update_memory=update_memory,
@@ -1029,7 +1074,7 @@ class GameEngine:
         alive_wolves = len(self.state.get_alive_wolves())
         alive_villagers = len(self.state.get_alive_villagers())
         event = create_game_status_event(self.state, alive_wolves, alive_villagers)
-        self.logger.log_event(event)
+        self._log_event(event)
         self.transcript.print_event(event, self.players)
 
     def _end_game(self, winner: str):
@@ -1037,7 +1082,7 @@ class GameEngine:
         remaining = [p.id for p in self.state.get_alive_players()]
 
         event = create_win_event(self.state, winner, remaining)
-        self.logger.log_event(event)
+        self._log_event(event)
         self.transcript.print_event(event, self.players)
 
         self.logger.log_usage_summary(self.ledger.game_summary())

@@ -5,6 +5,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 from werewolf.engine.game import GameEngine
@@ -185,7 +186,7 @@ class HumanApiTests(unittest.TestCase):
             self.assertEqual(result["pending_action"], game["pending_action"])
             self.assertEqual(result["waiting_for_human"], game["waiting_for_human"])
 
-    def play(self, game):
+    def play(self, game, *, stream=False):
         actions = []
         for _ in range(150):
             self.assert_player_view(game)
@@ -203,14 +204,122 @@ class HumanApiTests(unittest.TestCase):
                     self.assertNotIn(game["human_player_id"], targets)
                     payload["target_id"] = 5 if kind == "choose_wolf_kill" and 5 in targets else targets[0]
                 self.assertEqual(self.client.post("/api/advance").status_code, 400)
-                response = self.client.post("/api/human-action", json=payload)
+                response = self.client.post("/api/human-action/stream" if stream else "/api/human-action", json=payload)
             else:
-                response = self.client.post("/api/advance")
-            self.assertEqual(response.status_code, 200, response.json)
-            game, result = response.json["game"], response.json["result"]
+                response = self.client.post("/api/advance/stream" if stream else "/api/advance")
+            self.assertEqual(response.status_code, 200, response.get_data(as_text=True) if not stream else None)
+            data = self.assert_stream_phase(game, response) if stream else response.json
+            game, result = data["game"], data["result"]
             self.assert_player_view(game, result)
             self.assertEqual(game, self.client.get("/api/state").json["game"])
         self.fail("Game did not finish")
+
+    @staticmethod
+    def stream_frames(response):
+        for chunk in response.response:
+            for line in chunk.splitlines():
+                if line.startswith(b"data: "):
+                    yield json.loads(line[6:])
+
+    def assert_stream_phase(self, game, response):
+        self.assertEqual(response.mimetype, "text/event-stream")
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        self.assertEqual(response.headers["X-Accel-Buffering"], "no")
+        with response:
+            frames = list(self.stream_frames(response))
+        final = frames[-1]
+        self.assertEqual(final["type"], "complete", frames)
+        human_id = game["human_player_id"]
+        role = game["players"][human_id]["role"]
+        channels = {"public"}
+        if role == "werewolf":
+            channels.add("werewolf")
+        elif role == "seer":
+            channels.add("seer_private")
+        seen_events = []
+        thinking_since_event = None
+        for frame in frames[:-1]:
+            if frame["type"] == "event":
+                event = frame["event"]
+                seen_events.append(event)
+                self.assertIn(event["channel"], channels)
+                if event["type"] == "message" and event["speaker_id"] != human_id:
+                    self.assertIsNotNone(thinking_since_event)
+                    self.assertEqual(thinking_since_event, event["speaker_id"])
+                thinking_since_event = None
+            else:
+                self.assertEqual(frame["type"], "thinking", frame)
+                phase, player_id = frame["phase"], frame["player_id"]
+                if phase == "day_assess" or phase == "night_seer" or (
+                    phase in {"night_wolf_chat", "night_wolf_kill"} and role != "werewolf"
+                ):
+                    self.assertIsNone(player_id, frame)
+                else:
+                    self.assertIsInstance(player_id, int)
+                    self.assertNotEqual(player_id, human_id)
+                    if phase.startswith("night"):
+                        self.assertEqual(game["players"][player_id]["role"], "werewolf")
+                thinking_since_event = player_id
+        self.assertEqual(seen_events, [
+            e for e in final["result"]["phase_events"] if e["channel"] in channels
+        ])
+        return final
+
+    def test_streams_an_event_and_the_next_thinking_status_while_the_ai_is_blocked(self):
+        entered, release = Event(), Event()
+
+        class WaitingProvider(GameProvider):
+            def complete(self, request):
+                entered.set()
+                if not release.wait(timeout=10):
+                    raise RuntimeError("Timed out waiting for the live response assertion")
+                return super().complete(request)
+
+        game = self.start_game(0, WaitingProvider())
+        data = self.assert_stream_phase(game, self.client.post("/api/advance/stream"))
+        self.assertEqual(data["game"]["pending_action"]["action_type"], "wolf_chat")
+        with self.client.post(
+            "/api/human-action/stream", json={"action_type": "wolf_chat", "message": "Let's make a plan."},
+        ) as response:
+            frames = self.stream_frames(response)
+            try:
+                frame = next(frames)
+                self.assertEqual(frame["type"], "event")
+                self.assertEqual(frame["event"]["payload"]["text"], "Let's make a plan.")
+                frame = next(frames)
+                self.assertEqual(frame["type"], "thinking")
+                self.assertEqual(frame["player_id"], 1)
+                self.assertTrue(entered.wait(timeout=5))
+            finally:
+                release.set()
+            message, final = list(frames)
+            self.assertEqual(message["event"]["payload"]["text"], "Private wolf message")
+            self.assertEqual(final["type"], "complete")
+
+    def test_streaming_playthrough_keeps_night_identities_hidden(self):
+        for human_id in (3, 0, 2):
+            with self.subTest(human_id=human_id):
+                provider = GameProvider(first_votes={0: 1, 1: 0, 2: 1, 4: 2} if human_id == 3 else None)
+                game, actions = self.play(self.start_game(human_id, provider), stream=True)
+                self.assertIn(game["winner"], {"wolf", "village"})
+                kinds = {action["action_type"] for action in actions}
+                self.assertTrue({"speak_public", "vote"} <= kinds)
+                self.assertIn({3: "runoff_vote", 0: "choose_wolf_kill", 2: "seer_divine"}[human_id], kinds)
+
+    def test_stream_errors_do_not_consume_a_pending_turn(self):
+        game = self.start_game(0, GameProvider())
+        pending = self.assert_stream_phase(game, self.client.post("/api/advance/stream"))["game"]
+        for endpoint, params in (
+            ("/api/advance/stream", {}),
+            ("/api/human-action/stream", {"json": []}),
+            ("/api/human-action/stream", {"json": {"action_type": "wolf_chat", "message": ""}}),
+        ):
+            with self.subTest(endpoint=endpoint, params=params):
+                with self.client.post(endpoint, **params) as response:
+                    frames = list(self.stream_frames(response))
+                    self.assertEqual([f["type"] for f in frames], ["error"])
+                    self.assertTrue(frames[0]["error"])
+                self.assertEqual(self.client.get("/api/state").json["game"], pending)
 
     def test_playthrough_as_villager_werewolf_and_seer(self):
         for human_id, role in ((3, "villager"), (0, "werewolf"), (2, "seer")):

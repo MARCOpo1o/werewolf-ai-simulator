@@ -1,12 +1,13 @@
 import json
 from pathlib import Path
+from queue import Empty, Queue
 import threading
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request, render_template, send_file
+from flask import Flask, Response, jsonify, request, render_template, send_file, stream_with_context
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
-from werewolf.engine.game import GameEngine
+from werewolf.engine.game import GameEngine, GameInputError
 from werewolf.llm.registry import get_api_key, selectable_models
 from werewolf.reporting.parser import parse_game_log
 from werewolf.reporting.privacy import build_public_report
@@ -231,13 +232,77 @@ def human_action():
 
 
 def _phase_response(result):
+    return jsonify(_phase_payload(result))
+
+
+def _phase_payload(result):
     if result.get("done"):
         try:
             game_repository.refresh_game(game_engine.state.game_id)
         except Exception:
             app.logger.exception("Completed game index refresh failed")
     state = game_engine.get_state_dict()
-    return jsonify({"result": result, "game": state, "links": _game_links(state)})
+    return {"result": result, "game": state, "links": _game_links(state)}
+
+
+@app.route("/api/advance/stream", methods=["POST"])
+def advance_phase_stream():
+    return _stream_phase()
+
+
+@app.route("/api/human-action/stream", methods=["POST"])
+def human_action_stream():
+    data, error_response = _request_json_object()
+    error = error_response[0].get_json()["error"] if error_response is not None else None
+    return _stream_phase(data, validation_error=error)
+
+
+def _stream_phase(payload=None, *, validation_error=None):
+    engine = game_engine
+    frames = Queue()
+
+    def run_step():
+        try:
+            with _game_lock:
+                if engine is None:
+                    raise GameInputError("No game in progress")
+                if engine is not game_engine:
+                    raise GameInputError("The active game has changed")
+                if engine.human_player_id is None:
+                    raise GameInputError("Live turn streaming is only available in human mode")
+                if payload is None:
+                    if engine.pending_human_action is not None:
+                        raise GameInputError("Submit the pending human action before advancing")
+                    result = engine.run_next_phase(on_progress=frames.put)
+                else:
+                    result = engine.submit_human_action(payload, on_progress=frames.put)
+                frames.put({"type": "complete", **_phase_payload(result)})
+        except GameInputError as exc:
+            frames.put({"type": "error", "error": str(exc)})
+        except Exception:
+            app.logger.exception("Live game phase failed")
+            frames.put({"type": "error", "error": "Could not complete the game phase"})
+
+    @stream_with_context
+    def generate():
+        if validation_error is not None:
+            yield f"data: {json.dumps({'type': 'error', 'error': validation_error})}\n\n"
+            return
+        threading.Thread(target=run_step, daemon=True).start()
+        while True:
+            try:
+                frame = frames.get(timeout=10)
+            except Empty:
+                yield ": keep-alive\n\n"
+                continue
+            yield f"data: {json.dumps(frame)}\n\n"
+            if frame["type"] in {"complete", "error"}:
+                return
+
+    return Response(generate(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    })
 
 
 @app.route("/api/games")

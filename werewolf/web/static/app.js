@@ -7,6 +7,11 @@ let autoPlayTimer = null;
 let prefetchPromise = null;
 let modelCatalog = [];
 const healthCache = new Map();
+const liveTurnStatus = document.createElement('p');
+liveTurnStatus.id = 'live-turn-status';
+liveTurnStatus.hidden = true;
+liveTurnStatus.setAttribute('role', 'status');
+document.querySelector('#center-display .display-content').prepend(liveTurnStatus);
 
 // Deaths already revealed on screen. The engine state is one phase ahead of
 // the events being shown, so a victim keeps standing until it is announced.
@@ -16,10 +21,9 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, ch => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 
 /** Pause after the current event in auto play; long texts stay longer. */
-function autoPlayDelay() {
+function autoPlayDelay(event = isSteppingThroughEvents ? phaseEvents[eventIndex] : null) {
     const speed = document.getElementById('speed-select').value;
     if (speed === 'max') return 0;
-    const event = isSteppingThroughEvents ? phaseEvents[eventIndex] : null;
     if (!event) return 0;
     const length = (event.payload.text || event.payload.thought || '').length;
     const ms = Math.min(9000, 1400 + length * 22);
@@ -63,6 +67,7 @@ async function newGame(payload) {
     eventIndex = 0;
     isSteppingThroughEvents = false;
     prefetchPromise = null;
+    liveTurnStatus.hidden = true;
     if (autoPlayActive) stopAutoPlay();
     shownDead = new Set();
     document.getElementById('event-list').replaceChildren();
@@ -294,18 +299,18 @@ function applyPhaseResult(data) {
     phaseEvents = filterDisplayableEvents(data.result.phase_events || []);
     eventIndex = 0;
 
-    if (gameState.pending_action) {
-        if (autoPlayActive) stopAutoPlay();
+    if (gameState.human_player_id != null) {
         isSteppingThroughEvents = false;
         revealAllDeaths();
         renderPlayers();
         if (phaseEvents.length > 0) {
-            phaseEvents.slice(0, -1).forEach(addEventToLog);
-            eventIndex = phaseEvents.length - 1;
-            showCurrentEvent();
+            displayEvent(phaseEvents[phaseEvents.length - 1]);
         } else {
             clearCenterDisplay();
         }
+        if (gameState.pending_action && autoPlayActive) stopAutoPlay();
+        btn.disabled = autoPlayActive;
+        btn.textContent = 'Next Phase';
     } else if (phaseEvents.length > 0) {
         isSteppingThroughEvents = true;
         showCurrentEvent();
@@ -389,14 +394,9 @@ async function submitHumanAction(payload) {
     controls.forEach(control => { control.disabled = true; });
     error.classList.add('hidden');
     try {
-        const response = await fetch('/api/human-action', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await response.json();
+        const data = await postLivePhase('/api/human-action/stream', payload);
         if (gameState.game_id !== gameId) return;
-        if (!response.ok) throw new Error(data.error || 'Could not submit your action');
+        if (data.error) throw new Error(data.error);
         if (data.game.game_id !== gameId) {
             await fetchState();
             return;
@@ -410,11 +410,78 @@ async function submitHumanAction(payload) {
     }
 }
 
+async function postLivePhase(url, payload) {
+    const gameId = gameState.game_id;
+    showThinking({ label: 'Waiting for the other players…', player_id: null });
+    let reader;
+    try {
+        const options = { method: 'POST' };
+        if (payload !== undefined) {
+            options.headers = { 'Content-Type': 'application/json' };
+            options.body = JSON.stringify(payload);
+        }
+        const response = await fetch(url, options);
+        if (!response.ok || !response.body) throw new Error('Could not load the live turn');
+        reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) throw new Error('Live updates ended before the turn finished. Reload to see the current turn.');
+            buffer += decoder.decode(value, { stream: true });
+            let boundary;
+            while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+                const line = buffer.slice(0, boundary);
+                buffer = buffer.slice(boundary + 2);
+                if (!line.startsWith('data: ')) continue;
+                const frame = JSON.parse(line.slice(6));
+                if (frame.type === 'complete' || frame.type === 'error') return frame;
+                if (gameState.game_id === gameId) applyPhaseProgress(frame);
+            }
+        }
+    } finally {
+        if (gameState.game_id === gameId) liveTurnStatus.hidden = true;
+        if (reader) await reader.cancel().catch(() => {});
+    }
+}
+
+function applyPhaseProgress(frame) {
+    if (frame.type === 'thinking') {
+        if (gameState.phase !== frame.phase) {
+            gameState.phase = frame.phase;
+            renderGame();
+        }
+        showThinking(frame);
+    } else if (frame.type === 'event') {
+        const event = frame.event;
+        gameState.events.push(event);
+        if (gameState.phase !== event.phase || gameState.round !== event.round) {
+            gameState.phase = event.phase;
+            gameState.round = event.round;
+            renderGame();
+        }
+        if (isDisplayableEvent(event)) {
+            liveTurnStatus.hidden = true;
+            displayEvent(event);
+            addEventToLog(event);
+        }
+    }
+}
+
+function showThinking({ player_id, label }) {
+    liveTurnStatus.textContent = player_id === null ? label : `Player ${player_id} ${label}`;
+    liveTurnStatus.hidden = false;
+    highlightPlayer(player_id);
+    PixelScene.act(null);
+}
+
 /** Ask the engine for its next phase. Only one request may be open at a time:
  *  a second one would skip ahead and show the phases out of order. */
 function requestPhase() {
     if (!prefetchPromise) {
-        prefetchPromise = fetch('/api/advance', { method: 'POST' }).then(r => r.json());
+        prefetchPromise = gameState?.human_player_id != null
+            ? postLivePhase('/api/advance/stream')
+            : fetch('/api/advance', { method: 'POST' }).then(r => r.json());
     }
     return prefetchPromise;
 }
@@ -437,6 +504,7 @@ async function takeNextPhase() {
 
 async function advancePhase() {
     if (gameState?.pending_action) return;
+    if (gameState?.human_player_id != null && prefetchPromise) return;
     const btn = document.getElementById('advance-btn');
 
     if (isSteppingThroughEvents) {
@@ -485,9 +553,9 @@ function stopAutoPlay() {
     abtn.classList.remove('auto-playing');
     if (!gameState || !gameState.winner) {
         const btn = document.getElementById('advance-btn');
-        btn.disabled = false;
+        btn.disabled = gameState?.human_player_id != null && Boolean(prefetchPromise);
         if (isSteppingThroughEvents) updateButtonText();
-        else btn.textContent = 'Next Phase';
+        else btn.textContent = btn.disabled ? 'Loading...' : 'Next Phase';
     }
 }
 
@@ -497,6 +565,7 @@ function toggleAutoPlay() {
         stopAutoPlay();
         return;
     }
+    if (gameState.human_player_id != null && prefetchPromise) return;
     autoPlayActive = true;
     document.getElementById('autoplay-btn').textContent = 'Pause';
     document.getElementById('autoplay-btn').classList.add('auto-playing');
@@ -537,14 +606,20 @@ function autoPlayTick() {
         }
         applyPhaseResult(data);
         if (gameState.winner || !autoPlayActive) return;
-        autoPlayTimer = setTimeout(autoPlayTick, autoPlayDelay());
+        const lastLiveEvent = gameState.human_player_id != null
+            ? phaseEvents[phaseEvents.length - 1] : undefined;
+        autoPlayTimer = setTimeout(autoPlayTick, autoPlayDelay(lastLiveEvent));
     })();
 }
 
 function filterDisplayableEvents(events) {
-    return events.filter(e => 
-        e.type === 'message' || 
-        e.type === 'thought' || 
+    return events.filter(isDisplayableEvent);
+}
+
+function isDisplayableEvent(e) {
+    return (
+        e.type === 'message' ||
+        e.type === 'thought' ||
         e.type === 'vote' ||
         e.type === 'death_announcement' ||
         e.type === 'elimination' ||
@@ -594,9 +669,11 @@ function describeEvent(event) {
         case 'elimination': {
             const victim = payload.victim_id ?? payload.eliminated_id;
             const byWolves = payload.cause === 'wolf_kill';
+            const role = getPlayer(victim)?.role || 'unknown';
             return { css: 'death', face: victim, hint: byWolves ? 'was killed by the wolves' : 'was voted out',
-                html: `Their role was <b class="result ${getRoleClass(getPlayer(victim))}">${
-                    escapeHtml((getPlayer(victim)?.role || 'unknown').toUpperCase())}</b>`,
+                html: role === 'unknown' && gameState.human_player_id != null
+                    ? 'Their role will be revealed shortly.'
+                    : `Their role was <b class="result ${getRoleClass(getPlayer(victim))}">${escapeHtml(role.toUpperCase())}</b>`,
                 scene: null, dies: victim };
         }
         case 'kill':
@@ -630,6 +707,11 @@ function setDialog({ css = '', face = null, title = '', hint = '', html = '' }) 
 function showCurrentEvent() {
     const event = phaseEvents[eventIndex];
     if (!event) return;
+    displayEvent(event);
+    addEventToLog(event);
+}
+
+function displayEvent(event) {
     const view = describeEvent(event);
     if (view.dies !== undefined) {
         shownDead.add(view.dies);
@@ -638,7 +720,6 @@ function showCurrentEvent() {
     setDialog(view);
     PixelScene.act(view.scene);
     highlightPlayer(view.face);
-    addEventToLog(event);
 }
 
 function highlightPlayer(playerId) {
@@ -711,6 +792,7 @@ function renderGame() {
 }
 
 function formatPhase(phase) {
+    if (phase === 'day_assess' && gameState?.human_player_id != null) return 'Day - Reflection';
     const phases = {
         'setup': 'Setup',
         'night_wolf_chat': 'Night - Wolf Chat',
